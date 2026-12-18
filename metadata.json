@@ -1,0 +1,6 @@
+{
+  "name": "PookieMatch 2.0",
+  "description": "Social dating discovery, real-time Compatibility Sync, 5-game Dating Arcade, and interactive 3D Social Map.",
+  "requestFramePermissions": ["camera", "microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

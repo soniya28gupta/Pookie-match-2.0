@@ -1,0 +1,45 @@
+{
+  "expo": {
+    "name": "PookieMatch",
+    "slug": "pookiematch-native",
+    "scheme": "pookiematch",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "expo-image-picker",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Allow PookieMatch to use your location to show nearby venues and friends when you choose to share it."
+        }
+      ],
+      "expo-notifications",
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "cameraPermission": "Allow PookieMatch to use the camera during a video call.",
+          "microphonePermission": "Allow PookieMatch to use the microphone during a call."
+        }
+      ],
+      "expo-font"
+    ],
+    "android": {
+      "package": "com.pookiematch.mobile",
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.POST_NOTIFICATIONS"
+      ]
+    },
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

@@ -1,0 +1,130 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --pm-bg: #fdfaff;
+  --pm-surface: #ffffff;
+  --pm-surface-muted: #f7f1fc;
+  --pm-border: rgba(147, 51, 234, 0.14);
+  --pm-text: #1b1128;
+  --pm-text-muted: #65557a;
+  --pm-accent: #ec4899;
+  --pm-accent-2: #8b5cf6;
+  --pm-coral: #fb7185;
+  color-scheme: light;
+}
+
+html.dark {
+  --pm-bg: #0c0714;
+  --pm-surface: #160e24;
+  --pm-surface-muted: #211536;
+  --pm-border: rgba(236, 72, 153, 0.22);
+  --pm-text: #f8f5ff;
+  --pm-text-muted: #b5a6cc;
+  --pm-accent: #f472b6;
+  --pm-accent-2: #a78bfa;
+  --pm-coral: #fb7185;
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--pm-bg);
+    color: var(--pm-text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: 'Outfit', system-ui, -apple-system, sans-serif;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Smooth micro-interactions */
+@keyframes heartPop {
+  0% {
+    transform: scale(0.85);
+  }
+  45% {
+    transform: scale(1.2);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes floatBurst {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(0.8);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-64px) scale(1.35);
+  }
+}
+
+.animate-heart-pop {
+  animation: heartPop 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-float-burst {
+  animation: floatBurst 0.85s ease-out forwards;
+}
+
+/* Leaflet integration & dark tile aesthetic */
+.leaflet-container {
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+  background: var(--pm-surface-muted);
+  z-index: 1;
+}
+
+html.dark .pm-dark-tiles .leaflet-tile-pane {
+  filter: invert(0.92) hue-rotate(195deg) brightness(0.92) contrast(1.05) saturate(0.85);
+}
+
+.leaflet-control-attribution {
+  font-size: 10px !important;
+  background: rgba(255, 255, 255, 0.78) !important;
+  color: #334155 !important;
+}
+
+html.dark .leaflet-control-attribution {
+  background: rgba(15, 10, 26, 0.8) !important;
+  color: #cbd5e1 !important;
+}
+
+/* Safe area padding for mobile bottom nav */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

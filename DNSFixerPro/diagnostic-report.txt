@@ -1,0 +1,113 @@
+DNS Fixer Pro — Diagnostic Report
+Generated: 2026-12-18T11:01:37+05:30
+Summary: Windows DNS resolution failed and outbound TCP 443 probes did not connect (1.1.1.1: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions; 8.8.8.8: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions). Probe failure may reflect host network policy or this process's permissions.
+
+Adapter
+  Name: Wi-Fi
+  Description: Intel(R) Wi-Fi 6 AX201 160MHz
+  Status: Up
+  DHCP enabled: True
+  IPv4: 10.74.66.158
+  IPv6: 2401:4900:5b8c:6568:1684:9b7b:5165:e34b, 2401:4900:5b8c:6568:dce1:bd1:8392:5bd0, fe80::e01e:8019:291:6ad1
+  Subnet: 255.255.255.0
+  Gateway: fe80::6839:eeff:fe7a:e1da
+  Effective DNS: 10.74.66.198
+  DHCP DNS metadata: 10.74.66.198
+  Manual DNS metadata: not configured
+
+Checks
+  [PASS] Active adapter: Wi-Fi · Intel(R) Wi-Fi 6 AX201 160MHz · Up
+  [PASS] DHCP: DHCP is enabled.
+  [PASS] Configured DNS addresses: 10.74.66.198
+  [PASS] DNS Client service: DNS Client service is running.
+  [INFO] Proxy configuration: WinHTTP settings could not be verified: The following command was not found: winhttp show proxy.
+  [INFO] VPN status: VPN profile status unavailable: Exception calling "ProcessRecord" with "1" argument(s): "Access to a CIM resource was not available to the client."
+  [INFO] Windows Firewall: Firewall state/rule inspection unavailable: Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.
+try {
+  $p = Get-NetFirewallProfile -ErrorAction Stop | Select-Object Name,Enabled,DefaultInboundAction,DefaultOutboundAction
+  $blocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block 
+-ErrorAction Stop | Select-Object -First 50 DisplayName,Profile,PolicyStoreSourceType)
+  [pscustomobject]@{ Profiles=@($p); OutboundBlockRules=$blocks } | ConvertTo-Json -Depth 5 -Compress
+} catch { Write-Error $_; exit 3 }
+ : Exception calling "ProcessRecord" with "1" argument(s): "Access to a CIM resource was not available to the client."
+    + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException
+    + FullyQualifiedErrorId : Microsoft.PowerShell.Commands.WriteErrorException
+  [PASS] Hosts file: No registry.npmjs.org override was found.
+  [FAIL] Internet over TCP 443: TCP 443 probes to 1.1.1.1 and 8.8.8.8 failed.
+  [FAIL] DNS server 10.74.66.198 (Configured/DHCP DNS): 10.74.66.198 did not respond on DNS UDP/TCP 53. UDP: timed out; TCP: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions
+  [FAIL] DNS server 1.1.1.1 (Public DNS connectivity test): 1.1.1.1 did not respond on DNS UDP/TCP 53. UDP: timed out; TCP: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions
+  [FAIL] DNS server 8.8.8.8 (Public DNS connectivity test): 8.8.8.8 did not respond on DNS UDP/TCP 53. UDP: timed out; TCP: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions
+  [FAIL] Windows DNS lookup: Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.
+try { [System.Net.Dns]::GetHostAddresses('registry.npmjs.org') | ForEach-Object { $_.IPAddressToString } }
+catch { Write-Error $_.Exception.Message; exit 2 }
+ : Exception calling "GetHostAddresses" with "1" argument(s): "No such host is known"
+    + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException
+    + FullyQualifiedErrorId : Microsoft.PowerShell.Commands.WriteErrorException
+  [INFO] Captive portal: Could not distinguish a captive portal from blocked HTTP or offline connectivity: <urlopen error [Errno 11001] getaddrinfo failed>
+
+DNS server probes
+  10.74.66.198 (Configured/DHCP DNS)
+    UDP: {'reachable': False, 'resolved': False, 'error': 'timed out'}
+    TCP: {'reachable': False, 'resolved': False, 'error': '[WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions'}
+  1.1.1.1 (Public DNS connectivity test)
+    UDP: {'reachable': False, 'resolved': False, 'error': 'timed out'}
+    TCP: {'reachable': False, 'resolved': False, 'error': '[WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions'}
+  8.8.8.8 (Public DNS connectivity test)
+    UDP: {'reachable': False, 'resolved': False, 'error': 'timed out'}
+    TCP: {'reachable': False, 'resolved': False, 'error': '[WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions'}
+
+TCP 443 by IP
+  1.1.1.1: failed: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions
+  8.8.8.8: failed: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions
+
+Windows hostname resolution
+{
+  "resolved": false,
+  "error": "Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.\ntry { [System.Net.Dns]::GetHostAddresses('registry.npmjs.org') | ForEach-Object { $_.IPAddressToString } }\ncatch { Write-Error $_.Exception.Message; exit 2 }\n : Exception calling \"GetHostAddresses\" with \"1\" argument(s): \"No such host is known\"\n    + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException\n    + FullyQualifiedErrorId : Microsoft.PowerShell.Commands.WriteErrorException"
+}
+
+Captive portal probe
+{
+  "reachable": false,
+  "error": "<urlopen error [Errno 11001] getaddrinfo failed>",
+  "captive_suspected": null,
+  "url": "http://www.msftconnecttest.com/connecttest.txt"
+}
+
+DNS Client service
+{
+  "raw": "SERVICE_NAME: Dnscache \n        TYPE               : 10  WIN32_OWN_PROCESS  \n        STATE              : 4  RUNNING \n                                (NOT_STOPPABLE, NOT_PAUSABLE, IGNORES_SHUTDOWN)\n        WIN32_EXIT_CODE    : 0  (0x0)\n        SERVICE_EXIT_CODE  : 0  (0x0)\n        CHECKPOINT         : 0x0\n        WAIT_HINT          : 0x0",
+  "running": true
+}
+
+Proxy
+{
+  "wininet": {
+    "enabled": false,
+    "server": "http://127.0.0.1:8080;https://127.0.0.1:8080",
+    "pac_url": ""
+  },
+  "environment": {},
+  "winhttp": "The following command was not found: winhttp show proxy.",
+  "active": false
+}
+
+VPN
+{
+  "profiles": [],
+  "possible_adapters": [],
+  "available": false
+}
+
+Firewall
+{
+  "error": "Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.\ntry {\n  $p = Get-NetFirewallProfile -ErrorAction Stop | Select-Object Name,Enabled,DefaultInboundAction,DefaultOutboundAction\n  $blocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block \n-ErrorAction Stop | Select-Object -First 50 DisplayName,Profile,PolicyStoreSourceType)\n  [pscustomobject]@{ Profiles=@($p); OutboundBlockRules=$blocks } | ConvertTo-Json -Depth 5 -Compress\n} catch { Write-Error $_; exit 3 }\n : Exception calling \"ProcessRecord\" with \"1\" argument(s): \"Access to a CIM resource was not available to the client.\"\n    + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException\n    + FullyQualifiedErrorId : Microsoft.PowerShell.Commands.WriteErrorException"
+}
+
+Hosts file
+{
+  "path": "C:\\WINDOWS\\System32\\drivers\\etc\\hosts",
+  "matches": []
+}
+
+Note: report includes network configuration, not passwords or Wi-Fi credentials.
