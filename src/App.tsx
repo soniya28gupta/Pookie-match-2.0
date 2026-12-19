@@ -17,7 +17,6 @@ import { isSoundEnabled, playTone, setSoundEnabled } from './lib/feedback';
 import { ThemeProvider } from './context/ThemeContext';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
 import { AuthGate } from './components/AuthGate';
-import { AgeVerificationFlow } from './components/AgeVerificationFlow';
 import { DiscoverView } from './components/DiscoverView';
 import { CompatibilitySyncView } from './components/CompatibilitySyncView';
 import {
@@ -43,7 +42,6 @@ interface WsPacket {
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [booting, setBooting] = useState(true);
-  const [showVerificationSuccess, setShowVerificationSuccess] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>('discover');
   const [activeSyncSession, setActiveSyncSession] = useState<SyncSession | null>(null);
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
@@ -127,17 +125,6 @@ export default function App() {
         } else if (packet.event === 'call:end' || packet.event === 'call:decline') {
           setIncomingCall(null);
           setAutoAcceptIncoming(false);
-        } else if (packet.event === 'age_verification:updated') {
-          apiFetch<{ user: UserProfile }>('/api/auth/me')
-            .then((r) => {
-              if (r.user) {
-                if (r.user.adultVerified && r.user.verificationStatus === 'VERIFIED') {
-                  setShowVerificationSuccess(true);
-                }
-                setUser(r.user);
-              }
-            })
-            .catch(() => {});
         }
       } catch {
         // ignore invalid frames
@@ -218,21 +205,6 @@ export default function App() {
     { id: 'profile', label: 'Profile', icon: User },
   ];
 
-  const isAdultVerified = Boolean(
-    user?.adultVerified && user?.verificationStatus === 'VERIFIED'
-  );
-
-  const handleAgeVerificationUpdate = useCallback((updated: UserProfile) => {
-    setUser((prev) => {
-      const wasVerified = Boolean(prev?.adultVerified && prev?.verificationStatus === 'VERIFIED');
-      const nowVerified = Boolean(updated.adultVerified && updated.verificationStatus === 'VERIFIED');
-      if (!wasVerified && nowVerified) {
-        setShowVerificationSuccess(true);
-      }
-      return updated;
-    });
-  }, []);
-
   return (
     <ThemeProvider onPersistServer={handlePersistTheme}>
       {booting ? (
@@ -240,23 +212,7 @@ export default function App() {
           Loading PookieMatch 2.0...
         </div>
       ) : !user ? (
-        <AuthGate
-          onAuthenticated={(u) => {
-            setShowVerificationSuccess(false);
-            setUser(u);
-          }}
-        />
-      ) : !isAdultVerified || showVerificationSuccess ? (
-        <AgeVerificationFlow
-          user={user}
-          onUserUpdated={handleAgeVerificationUpdate}
-          onLoggedOut={() => {
-            setShowVerificationSuccess(false);
-            setStoredToken(null);
-            setUser(null);
-          }}
-          onContinueToApp={() => setShowVerificationSuccess(false)}
-        />
+        <AuthGate onAuthenticated={(u) => setUser(u)} />
       ) : (
         <div className="min-h-screen bg-[var(--pm-bg)] text-[var(--pm-text)] flex flex-col pb-16 sm:pb-0">
           {/* Clean 3-Zone Top Bar */}

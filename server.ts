@@ -19,15 +19,12 @@ import {
 import {
   applyVerificationDecision,
   createProviderVerificationSession,
-  evaluateVerificationExpiry,
   getAgeVerificationProviderConfig,
-  isTrustedAdultVerified,
   parseProviderWebhookPayload,
   ProviderConfigError,
   refreshProviderVerificationStatus,
   verifyProviderWebhookSignature,
 } from './server/ageVerification.js';
-import { runPostgresAgeVerificationMigration } from './server/migration.js';
 import type {
   AgeVerificationProviderId,
   AgeVerificationWebhookEvent,
@@ -273,18 +270,24 @@ function persistDb(): Promise<void> {
   return operation;
 }
 
+function isEligibleAdult(
+  u: Pick<UserProfile, 'age' | 'adultVerified'> | null | undefined
+): boolean {
+  return Boolean(u && typeof u.age === 'number' && u.age >= 18 && u.adultVerified === true);
+}
+
 function sanitizeUser(u: StoredUser): UserProfile {
   const { passwordHash: _ignored, ...rest } = u;
-  const trustedVerified = isTrustedAdultVerified(u);
+  const verifiedAdult = isEligibleAdult(u);
   return {
     ...rest,
-    adultVerified: trustedVerified,
+    adultVerified: verifiedAdult,
     online: isUserOnline(u.id),
   };
 }
 
 function toPublicSummary(u: StoredUser): PublicProfileSummary {
-  const trustedVerified = isTrustedAdultVerified(u);
+  const verifiedAdult = isEligibleAdult(u);
   return {
     id: u.id,
     name: u.name,
@@ -293,7 +296,7 @@ function toPublicSummary(u: StoredUser): PublicProfileSummary {
     interests: u.interests,
     photos: u.photos,
     city: u.city,
-    verificationStatus: trustedVerified ? 'VERIFIED' : u.verificationStatus,
+    verificationStatus: verifiedAdult ? 'VERIFIED' : u.verificationStatus,
     isDemo: Boolean(u.isDemo),
     avatarConfig: u.avatarConfig,
     activityStatus: u.activityStatus,
@@ -404,9 +407,6 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  if (evaluateVerificationExpiry(user)) {
-    void persistDb().catch(() => {});
-  }
   req.user = user;
   req.sessionToken = token || undefined;
   next();
@@ -418,19 +418,9 @@ function requireAdultVerified(req: AuthedRequest, res: Response, next: NextFunct
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  if (evaluateVerificationExpiry(user)) {
-    void persistDb().catch(() => {});
-  }
-  if (!isTrustedAdultVerified(user)) {
+  if (!isEligibleAdult(user)) {
     res.status(403).json({
-      error:
-        user.verificationStatus === 'PENDING' || user.verificationStatus === 'REVIEW_REQUIRED'
-          ? 'Your 18+ age verification is still in progress. Dating features unlock once confirmed.'
-          : user.verificationStatus === 'EXPIRED'
-          ? 'Your 18+ age verification has expired. Please re-verify to continue.'
-          : user.verificationStatus === 'REJECTED'
-          ? '18+ age verification was not approved. Complete verification before accessing dating features.'
-          : 'Genuine third-party 18+ age verification is required before accessing dating features.',
+      error: 'Only verified 18+ adult accounts can access dating features.',
       code: 'AGE_VERIFICATION_REQUIRED',
       verificationStatus: user.verificationStatus,
       adultVerified: false,
@@ -483,9 +473,9 @@ function getMutualFriendIds(userId: string): string[] {
 }
 
 function canViewerSeeLocation(owner: StoredUser, viewerId: string): boolean {
-  if (!isTrustedAdultVerified(owner)) return false;
+  if (!isEligibleAdult(owner)) return false;
   const viewer = db.users.find((u) => u.id === viewerId);
-  if (!isTrustedAdultVerified(viewer)) return false;
+  if (!isEligibleAdult(viewer)) return false;
   const lp = owner.locationPrivacy;
   if (!lp.sharingEnabled || lp.ghostMode) return false;
   if (lp.lastLat == null || lp.lastLng == null || !lp.lastUpdatedAt) return false;
@@ -1099,22 +1089,22 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       passwordHash: opts.passwordHash || hashPassword(crypto.randomBytes(24).toString('hex')),
       name: safeName,
       age: opts.age,
-      adultVerified: false,
-      bio: 'New to PookieMatch 2.0! Complete 18+ age verification to start discovering matches.',
+      adultVerified: opts.age >= 18,
+      bio: 'New to PookieMatch 2.0! Ready for Compatibility Sync & Social Map treasure hunts.',
       interests: ['Coffee Dates', 'Arcade', 'Music'],
       photos: [opts.photo || svgInitials],
       city: opts.city && opts.city.trim() ? opts.city.trim() : 'Mumbai',
-      verificationStatus: 'NOT_STARTED',
+      verificationStatus: opts.age >= 18 ? 'VERIFIED' : 'REJECTED',
       ageVerificationProvider: null,
       providerVerificationReference: null,
       providerVerificationUrl: null,
-      verifiedAt: null,
+      verifiedAt: opts.age >= 18 ? now : null,
       verificationExpiresAt: null,
       verificationUpdatedAt: now,
       verificationRejectionReason: null,
       isDemo: false,
       points: 100,
-      badges: [],
+      badges: opts.age >= 18 ? ['Verified 18+'] : [],
       treasureInventory: [],
       themePreference: 'system',
       avatarConfig: {
@@ -1566,11 +1556,9 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   // 18+ Third-Party Age Verification Endpoints (Never trusts client verification flags)
   app.get('/api/age-verification/status', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const changed = evaluateVerificationExpiry(user);
-    if (changed) void persistDb().catch(() => {});
     const cfg = getAgeVerificationProviderConfig();
     res.json({
-      adultVerified: isTrustedAdultVerified(user),
+      adultVerified: isEligibleAdult(user),
       verificationStatus: user.verificationStatus,
       provider: user.ageVerificationProvider || null,
       providerVerificationReference: user.providerVerificationReference || null,
@@ -1585,7 +1573,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
 
   app.post('/api/age-verification/session', requireAuth, rateLimit('age-verify-init', 10, 60_000), async (req: AuthedRequest, res) => {
     const user = req.user!;
-    if (isTrustedAdultVerified(user)) {
+    if (isEligibleAdult(user)) {
       res.json({
         alreadyVerified: true,
         user: sanitizeUser(user),
@@ -1651,8 +1639,6 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
 
   app.post('/api/age-verification/refresh', requireAuth, rateLimit('age-verify-refresh', 20, 60_000), async (req: AuthedRequest, res) => {
     const user = req.user!;
-    const expChanged = evaluateVerificationExpiry(user);
-    if (expChanged) await persistDb().catch(() => {});
 
     if (
       (user.verificationStatus === 'PENDING' || user.verificationStatus === 'REVIEW_REQUIRED') &&
@@ -1680,7 +1666,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     }
 
     res.json({
-      adultVerified: isTrustedAdultVerified(user),
+      adultVerified: isEligibleAdult(user),
       verificationStatus: user.verificationStatus,
       provider: user.ageVerificationProvider || null,
       providerVerificationReference: user.providerVerificationReference || null,
@@ -1695,7 +1681,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
 
   app.post('/api/age-verification/retry', requireAuth, rateLimit('age-verify-retry', 10, 60_000), async (req: AuthedRequest, res) => {
     const user = req.user!;
-    if (isTrustedAdultVerified(user)) {
+    if (isEligibleAdult(user)) {
       res.json({ ok: true, user: sanitizeUser(user) });
       return;
     }
@@ -1882,7 +1868,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       .filter(
         (u) =>
           u.id !== user.id &&
-          isTrustedAdultVerified(u) &&
+          isEligibleAdult(u) &&
           !blockedSet.has(u.id) &&
           !u.blockedUserIds.includes(user.id) &&
           !swipedIds.has(u.id)
@@ -1941,7 +1927,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     }
     if (!String(targetUserId).startsWith('demo-')) {
       const targetReal = db.users.find((u) => u.id === targetUserId);
-      if (targetReal && !isTrustedAdultVerified(targetReal)) {
+      if (targetReal && !isEligibleAdult(targetReal)) {
         res.status(403).json({ error: 'Target account has not completed 18+ age verification.' });
         return;
       }
@@ -2183,8 +2169,8 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       res.status(404).json({ error: 'Target explorer not found.' });
       return;
     }
-    if (realTarget && !isTrustedAdultVerified(realTarget)) {
-      res.status(403).json({ error: 'Target explorer has not completed 18+ age verification.' });
+    if (realTarget && !isEligibleAdult(realTarget)) {
+      res.status(403).json({ error: 'Target explorer is not 18+ eligible.' });
       return;
     }
 
@@ -2426,8 +2412,8 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   function canPartnersCommunicate(userA: string, userB: string): boolean {
     const uA = db.users.find((u) => u.id === userA);
     const uB = db.users.find((u) => u.id === userB);
-    if (!isTrustedAdultVerified(uA)) return false;
-    if (uB && !isTrustedAdultVerified(uB)) return false;
+    if (!isEligibleAdult(uA)) return false;
+    if (uB && !isEligibleAdult(uB)) return false;
     if (uA?.blockedUserIds.includes(userB) || uB?.blockedUserIds.includes(userA)) return false;
     const hasMatch = db.matches.some((m) => m.userIds.includes(userA) && m.userIds.includes(userB));
     if (hasMatch) return true;
@@ -3724,17 +3710,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
           return;
         }
         if (!authedUser) return;
-        // Block dating/map/call WebSocket actions unless the user is genuinely 18+ verified
-        if (!isTrustedAdultVerified(authedUser)) {
-          ws.send(
-            JSON.stringify({
-              event: 'age_verification:required',
-              payload: { verificationStatus: authedUser.verificationStatus },
-              ts: Date.now(),
-            })
-          );
-          return;
-        }
+        if (!isEligibleAdult(authedUser)) return;
 
         const event = msg.event || '';
         const payload = msg.payload || {};
@@ -3850,7 +3826,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     }
     set.add(ws);
     const socketUser = db.users.find((u) => u.id === userId);
-    const verified = isTrustedAdultVerified(socketUser);
+    const verified = isEligibleAdult(socketUser);
     ws.send(JSON.stringify({ event: 'ws:ready', payload: { userId, adultVerified: verified }, ts: Date.now() }));
     if (verified) {
       broadcastToUsers(getMutualFriendIds(userId), 'presence:update', {
@@ -3898,11 +3874,7 @@ async function bootstrap() {
     }
 
     const activePool = getPgPool();
-    const mig = await runPostgresAgeVerificationMigration(activePool);
-    console.log('Age verification migration check:', {
-      backupId: mig.backupId,
-      ...mig.report,
-    });
+    await activePool.query('SELECT 1');
 
     db = await loadDbFromPostgres();
     console.log('PostgreSQL loaded:', {

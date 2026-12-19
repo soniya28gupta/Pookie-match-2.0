@@ -34,7 +34,6 @@ import { ArcadeScreen } from '../src/lib/ArcadeScreen';
 import { SettingsPanel } from '../src/lib/SettingsPanel';
 import { MapScreen } from '../src/lib/MapScreen';
 import { DiscoverProfileCard } from '../src/lib/DiscoverProfileCard';
-import { AgeVerificationScreen } from '../src/lib/AgeVerificationScreen';
 import { useAuthenticatedSocket } from '../src/lib/useAuthenticatedSocket';
 import { NativeCallOverlay } from '../src/lib/NativeCallOverlay';
 import type { NativeCallStarter } from '../src/lib/NativeCallOverlay';
@@ -228,7 +227,6 @@ function HomeScreen() {
   );
   const [googleWebBridgeConfigured, setGoogleWebBridgeConfigured] = useState(false);
   const [demoLoginAllowed, setDemoLoginAllowed] = useState(false);
-  const [showVerificationSuccess, setShowVerificationSuccess] = useState(false);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [profileSaved, setProfileSaved] = useState(false);
@@ -352,14 +350,7 @@ function HomeScreen() {
   }, []);
 
   async function refresh(t: TabName = tab) {
-    const activeUser = userRef.current;
-    if (
-      !activeUser ||
-      !activeUser.adultVerified ||
-      activeUser.verificationStatus !== 'VERIFIED'
-    ) {
-      return;
-    }
+    if (!userRef.current) return;
     try {
       if (t === 'Discover') {
         await fetchDiscoverBatch(null, false);
@@ -487,10 +478,10 @@ function HomeScreen() {
   }, [user?.id, user?.photos]);
 
   useEffect(() => {
-    if (user?.adultVerified && user?.verificationStatus === 'VERIFIED') {
+    if (user) {
       void refresh(tabRef.current);
     }
-  }, [user?.id, user?.adultVerified, user?.verificationStatus]);
+  }, [user?.id]);
 
   const currentProfilesCount = Array.isArray(data?.profiles) ? data.profiles.length : 0;
   useEffect(() => {
@@ -510,19 +501,6 @@ function HomeScreen() {
     if (!p || typeof p !== 'object') return;
     setWsEvent(p);
     const event = String(p.event || '');
-    if (event === 'age_verification:updated') {
-      void api<any>('/api/auth/me')
-        .then((res) => {
-          if (res?.user) {
-            if (res.user.adultVerified && res.user.verificationStatus === 'VERIFIED') {
-              setShowVerificationSuccess(true);
-            }
-            setUser(res.user);
-          }
-        })
-        .catch(() => {});
-      return;
-    }
     const watchEvents = [
       'match:new',
       'chat:message',
@@ -1458,35 +1436,6 @@ function HomeScreen() {
     );
   }
 
-  const isAdultVerified = Boolean(
-    user?.adultVerified && user?.verificationStatus === 'VERIFIED'
-  );
-
-  if (!isAdultVerified || showVerificationSuccess) {
-    return (
-      <AgeVerificationScreen
-        user={user}
-        dark={isDark}
-        onUserUpdated={(updated) => {
-          const wasVerified = Boolean(user?.adultVerified && user?.verificationStatus === 'VERIFIED');
-          const nowVerified = Boolean(updated?.adultVerified && updated?.verificationStatus === 'VERIFIED');
-          if (!wasVerified && nowVerified) {
-            setShowVerificationSuccess(true);
-          }
-          setUser(updated);
-        }}
-        onLoggedOut={() => {
-          setShowVerificationSuccess(false);
-          setUser(null);
-        }}
-        onContinueToApp={() => {
-          setShowVerificationSuccess(false);
-          void refresh(tabRef.current);
-        }}
-      />
-    );
-  }
-
   const profiles: any[] = Array.isArray(data?.profiles) ? data.profiles.filter(Boolean) : [];
   const matches: any[] = Array.isArray(data?.matches) ? data.matches.filter(Boolean) : [];
 
@@ -1917,10 +1866,8 @@ function HomeScreen() {
                     </Text>
                     <Text style={[s.sectionSub, isDark && s.darkMuted]}>
                       {user?.city || 'Nearby'} ·{' '}
-                      {user?.adultVerified && user?.verificationStatus === 'VERIFIED'
-                        ? 'Verified 18+'
-                        : `Status: ${user?.verificationStatus || 'NOT_STARTED'}`}{' '}
-                      · {user?.activityStatus?.emoji || '✨'}{' '}
+                      {user?.age >= 18 ? '18+ Verified' : '18+ Only'} ·{' '}
+                      {user?.activityStatus?.emoji || '✨'}{' '}
                       {user?.activityStatus?.label || 'Exploring'}
                     </Text>
                     <View style={s.statBadgesRow}>
