@@ -10,10 +10,18 @@ import { api } from './api';
 
 type AvatarConfig = {
   skinTone: string;
+  faceShape?: 'oval' | 'round' | 'heart' | 'square';
   hairStyle: 'wavy' | 'bob' | 'spiky' | 'bun' | 'curly' | 'buzz';
   hairColor: string;
+  eyes?: 'bright' | 'hazel' | 'cat' | 'dreamy';
+  eyebrows?: 'soft' | 'arched' | 'bold' | 'relaxed';
+  nose?: 'button' | 'classic' | 'petite';
+  mouth?: 'smile' | 'grin' | 'smirk' | 'chill';
   outfit: 'hoodie' | 'jacket' | 'cardigan' | 'tee' | 'blazer';
   outfitColor: string;
+  bottom?: 'jeans' | 'joggers' | 'shorts' | 'skirt';
+  bottomColor?: string;
+  shoes?: 'sneakers' | 'boots' | 'loafers';
   accessory: 'none' | 'glasses' | 'headphones' | 'cap' | 'crown' | 'flower';
   expression: 'happy' | 'wink' | 'cool' | 'excited' | 'chill';
   pose: 'idle' | 'walk' | 'sit' | 'dance' | 'sleep' | 'celebrate';
@@ -42,12 +50,21 @@ const colors = {
 };
 
 const choices: any = {
+  faceShape: ['oval', 'round', 'heart', 'square'],
   hairStyle: ['wavy', 'bob', 'spiky', 'bun', 'curly', 'buzz'],
+  eyes: ['bright', 'hazel', 'cat', 'dreamy'],
+  eyebrows: ['soft', 'arched', 'bold', 'relaxed'],
+  nose: ['button', 'classic', 'petite'],
+  mouth: ['smile', 'grin', 'smirk', 'chill'],
   outfit: ['hoodie', 'jacket', 'cardigan', 'tee', 'blazer'],
+  bottom: ['jeans', 'joggers', 'shorts', 'skirt'],
+  shoes: ['sneakers', 'boots', 'loafers'],
   accessory: ['none', 'glasses', 'headphones', 'cap', 'crown', 'flower'],
   expression: ['happy', 'wink', 'cool', 'excited', 'chill'],
   pose: ['idle', 'walk', 'sit', 'dance', 'sleep', 'celebrate'],
 };
+
+const bottomColors = ['#2563eb', '#272038', '#334155', '#be185d', '#166534'];
 
 const tones = ['#f6d2b8', '#eab896', '#d99b72', '#c28056', '#8d5636'];
 const hairColors = ['#1c1426', '#3d251e', '#5a3222', '#a855f7', '#fbbf24'];
@@ -66,10 +83,18 @@ const activities: { type: ActivityType; label: string; emoji: string }[] = [
 
 const DEFAULT_AVATAR_CONFIG: AvatarConfig = {
   skinTone: '#eab896',
+  faceShape: 'oval',
   hairStyle: 'wavy',
   hairColor: '#1c1426',
+  eyes: 'bright',
+  eyebrows: 'soft',
+  nose: 'button',
+  mouth: 'smile',
   outfit: 'hoodie',
   outfitColor: '#ec4899',
+  bottom: 'jeans',
+  bottomColor: '#2563eb',
+  shoes: 'sneakers',
   accessory: 'none',
   expression: 'happy',
   pose: 'idle',
@@ -175,7 +200,7 @@ export function AvatarStudioNative({ user, onSaved, dark = false }: Props) {
 
   function swatches(
     title: string,
-    key: 'skinTone' | 'hairColor' | 'outfitColor',
+    key: 'skinTone' | 'hairColor' | 'outfitColor' | 'bottomColor',
     opts: string[]
   ) {
     return (
@@ -246,13 +271,21 @@ export function AvatarStudioNative({ user, onSaved, dark = false }: Props) {
       <View style={[s.panel, dark && s.darkPanel]}>
         <Text style={[s.section, dark && s.darkText]}>Appearance</Text>
         {swatches('Skin Tone', 'skinTone', tones)}
+        {picker('Face Shape', 'faceShape', choices.faceShape)}
         {swatches('Hair Color', 'hairColor', hairColors)}
         {picker('Hairstyle', 'hairStyle', choices.hairStyle)}
-        {picker('Outfit', 'outfit', choices.outfit)}
-        {swatches('Outfit Color', 'outfitColor', outfitColors)}
-        {picker('Accessory', 'accessory', choices.accessory)}
+        {picker('Eyes', 'eyes', choices.eyes)}
+        {picker('Eyebrows', 'eyebrows', choices.eyebrows)}
+        {picker('Nose', 'nose', choices.nose)}
+        {picker('Mouth', 'mouth', choices.mouth)}
+        {picker('Top Outfit', 'outfit', choices.outfit)}
+        {swatches('Top Color', 'outfitColor', outfitColors)}
+        {picker('Bottoms', 'bottom', choices.bottom)}
+        {swatches('Bottoms Color', 'bottomColor', bottomColors)}
+        {picker('Shoes', 'shoes', choices.shoes)}
+        {picker('Headwear & Accessories', 'accessory', choices.accessory)}
         {picker('Expression', 'expression', choices.expression)}
-        {picker('Pose', 'pose', choices.pose)}
+        {picker('Pose & Animation', 'pose', choices.pose)}
       </View>
 
       <View style={[s.panel, dark && s.darkPanel]}>

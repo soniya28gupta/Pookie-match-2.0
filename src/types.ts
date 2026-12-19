@@ -17,12 +17,28 @@ export type AvatarAccessory = 'none' | 'glasses' | 'headphones' | 'cap' | 'crown
 export type AvatarExpression = 'happy' | 'wink' | 'cool' | 'excited' | 'chill';
 export type AvatarPose = 'idle' | 'walk' | 'sit' | 'dance' | 'sleep' | 'celebrate';
 
+export type AvatarFaceShape = 'oval' | 'round' | 'heart' | 'square';
+export type AvatarEyeStyle = 'bright' | 'hazel' | 'cat' | 'dreamy';
+export type AvatarBrowStyle = 'soft' | 'arched' | 'bold' | 'relaxed';
+export type AvatarNoseStyle = 'button' | 'classic' | 'petite';
+export type AvatarMouthStyle = 'smile' | 'grin' | 'smirk' | 'chill';
+export type AvatarBottomStyle = 'jeans' | 'joggers' | 'shorts' | 'skirt';
+export type AvatarShoeStyle = 'sneakers' | 'boots' | 'loafers';
+
 export interface AvatarConfig {
   skinTone: string;
+  faceShape?: AvatarFaceShape;
   hairStyle: AvatarHairStyle;
   hairColor: string;
+  eyes?: AvatarEyeStyle;
+  eyebrows?: AvatarBrowStyle;
+  nose?: AvatarNoseStyle;
+  mouth?: AvatarMouthStyle;
   outfit: AvatarOutfit;
   outfitColor: string;
+  bottom?: AvatarBottomStyle;
+  bottomColor?: string;
+  shoes?: AvatarShoeStyle;
   accessory: AvatarAccessory;
   expression: AvatarExpression;
   pose: AvatarPose;
@@ -39,6 +55,7 @@ export interface ActivityStatus {
 export interface LocationPrivacy {
   sharingEnabled: boolean; // Always false by default
   ghostMode: boolean; // Always true by default
+  footstepsEnabled?: boolean;
   shareMode: 'all_friends' | 'selected_friends';
   allowedFriendIds: string[];
   excludedFriendIds: string[];
@@ -48,9 +65,34 @@ export interface LocationPrivacy {
   expiresAt?: number | null;
 }
 
+export type AuthProviderId = 'email' | 'google' | 'phone';
+
+export type AgeVerificationStatus =
+  | 'NOT_STARTED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'REJECTED'
+  | 'EXPIRED'
+  | 'REVIEW_REQUIRED';
+
+export type AgeVerificationProviderId = 'persona' | 'veriff' | 'sumsub';
+
+export interface AgeVerificationWebhookEvent {
+  id: string;
+  eventKey: string;
+  provider: AgeVerificationProviderId;
+  referenceId: string;
+  userId?: string;
+  status: AgeVerificationStatus;
+  processedAt: number;
+}
+
 export interface UserProfile {
   id: string;
   email: string;
+  phone?: string;
+  googleSub?: string;
+  authProviders?: AuthProviderId[];
   name: string;
   age: number;
   adultVerified: boolean;
@@ -58,7 +100,15 @@ export interface UserProfile {
   interests: string[];
   photos: string[];
   city: string;
-  verificationStatus: 'verified' | 'demo';
+  verificationStatus: AgeVerificationStatus;
+  ageVerificationProvider?: AgeVerificationProviderId | null;
+  providerVerificationReference?: string | null;
+  providerVerificationUrl?: string | null;
+  verifiedAt?: number | null;
+  verificationExpiresAt?: number | null;
+  verificationUpdatedAt?: number | null;
+  verificationRejectionReason?: string | null;
+  legacyUnverifiedMigratedAt?: number | null;
   isDemo?: boolean;
   points: number;
   badges: string[];
@@ -97,7 +147,7 @@ export interface DiscoverProfile {
   photos: string[];
   city: string;
   distanceKm: number;
-  verificationStatus: 'verified' | 'demo';
+  verificationStatus: AgeVerificationStatus | 'demo';
   isDemo: boolean;
   demoLabel?: string;
   compatibilityHint: number;
@@ -134,7 +184,7 @@ export interface PublicProfileSummary {
   interests: string[];
   photos: string[];
   city: string;
-  verificationStatus: 'verified' | 'demo';
+  verificationStatus: AgeVerificationStatus | 'demo';
   isDemo: boolean;
   avatarConfig: AvatarConfig;
   activityStatus: ActivityStatus;
@@ -254,3 +304,88 @@ export type ArcadeGameId =
   | 'sketch_mode'
   | 'escape_room'
   | 'truth_dare';
+
+export type MapVisibility = 'all' | 'us_two' | 'matches' | 'mine';
+export type MapReactionType = 'love' | 'warm' | 'keep';
+export type MapMemoryKind = '3d_gift' | 'note' | 'photo' | 'voice' | 'video';
+
+export interface MapReplyRecord {
+  id: string;
+  userId: string;
+  userName: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface MapReactionsMap {
+  love: string[];
+  warm: string[];
+  keep: string[];
+}
+
+export interface MapMemoryRecord {
+  id: string;
+  kind: MapMemoryKind;
+  giftKind?: 'teddy' | 'flowers' | 'cat' | 'lamp';
+  title: string;
+  text: string;
+  mediaDataUrl?: string;
+  lat: number;
+  lng: number;
+  venueId?: string;
+  venueName?: string;
+  ownerId: string;
+  ownerName: string;
+  ownerPhoto: string;
+  visibility: MapVisibility;
+  targetUserId?: string;
+  reactions: MapReactionsMap;
+  replies: MapReplyRecord[];
+  createdAt: number;
+  expiresAt?: number | null;
+}
+
+export interface MapDropRecord {
+  id: string;
+  catalogId: string;
+  itemName: string;
+  emoji: string;
+  isVip: boolean;
+  note: string;
+  mediaDataUrl?: string;
+  lat: number;
+  lng: number;
+  venueId?: string;
+  venueName?: string;
+  ownerId: string;
+  ownerName: string;
+  ownerPhoto: string;
+  visibility: MapVisibility;
+  targetUserId?: string;
+  reactions: MapReactionsMap;
+  replies: MapReplyRecord[];
+  collectedBy?: string | null;
+  createdAt: number;
+  expiresAt?: number | null;
+}
+
+export interface MapFootstepRecord {
+  id: string;
+  userId: string;
+  lat: number;
+  lng: number;
+  city?: string;
+  createdAt: number;
+}
+
+export interface MapVisitRecord {
+  id: string;
+  userId: string;
+  venueId: string;
+  venueName: string;
+  category?: string;
+  lat: number;
+  lng: number;
+  visitCount: number;
+  lastVisitedAt: number;
+}

@@ -341,7 +341,11 @@ export function DiscoverProfileCard({
                 <View style={s.scrimMetaItem}>
                   <Ionicons name="shield-checkmark" size={13} color="#34d399" />
                   <Text style={s.scrimMetaText}>
-                    {profile.isDemo ? 'Demo Profile' : 'Verified 18+'}
+                    {profile.isDemo
+                      ? 'Demo Profile'
+                      : profile.verificationStatus === 'VERIFIED'
+                      ? 'Verified 18+'
+                      : 'Pending Verification'}
                   </Text>
                 </View>
               </View>

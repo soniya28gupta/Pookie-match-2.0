@@ -1,98 +1,122 @@
-﻿import AsyncStorage from '@react-native-async-storage/async-storage';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 
 const API_URL_KEY = 'pm_api_base_url';
-const DEFAULT_API_URL = (process.env.EXPO_PUBLIC_API_URL || 'http://127.0.0.1:3000').replace(/\/+$/, '');
+const TOKEN_KEY = 'pm_session_token';
+const PROD_RENDER_URL = 'https://pookie-match-2-0.onrender.com';
 
-export let API_BASE_URL = DEFAULT_API_URL;
+const RAW_ENV_URL = (process.env.EXPO_PUBLIC_API_URL || '').trim().replace(/\/+$/, '');
+
+function computeDefaultApiUrl(): string {
+  if (!__DEV__) {
+    if (
+      RAW_ENV_URL &&
+      /^https:\/\//i.test(RAW_ENV_URL) &&
+      !/^https:\/\/(localhost|127\.0\.0\.1)/i.test(RAW_ENV_URL)
+    ) {
+      return RAW_ENV_URL;
+    }
+    return PROD_RENDER_URL;
+  }
+  if (RAW_ENV_URL && /^https?:\/\//i.test(RAW_ENV_URL)) {
+    return RAW_ENV_URL;
+  }
+  return 'http://127.0.0.1:3000';
+}
+
+export let API_BASE_URL = computeDefaultApiUrl();
 
 export async function initApiBaseUrl(): Promise<string> {
-  const hasEnvUrl = Boolean(process.env.EXPO_PUBLIC_API_URL && process.env.EXPO_PUBLIC_API_URL.trim());
-
-  if (!__DEV__ && hasEnvUrl) {
-    API_BASE_URL = DEFAULT_API_URL;
-    try {
-      await AsyncStorage.removeItem(API_URL_KEY);
-    } catch {
-      // ignore storage errors
-    }
-    return API_BASE_URL;
-  }
-
+  API_BASE_URL = computeDefaultApiUrl();
   try {
-    const saved = await AsyncStorage.getItem(API_URL_KEY);
-    if (saved && /^https?:\/\//i.test(saved.trim())) {
-      const clean = saved.trim().replace(/\/+$/, '');
-      const isLocalOrLan = /^https?:\/\/(127\.0\.0\.1|localhost|10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(clean);
-      if (isLocalOrLan && hasEnvUrl) {
-        await AsyncStorage.removeItem(API_URL_KEY);
-        API_BASE_URL = DEFAULT_API_URL;
-        return API_BASE_URL;
+    await AsyncStorage.removeItem(API_URL_KEY);
+  } catch {
+    // ignore storage cleanup
+  }
+  return API_BASE_URL;
+}
+
+export async function getToken(): Promise<string | null> {
+  return SecureStore.getItemAsync(TOKEN_KEY);
+}
+
+export async function setToken(token: string | null): Promise<void> {
+  if (token) await SecureStore.setItemAsync(TOKEN_KEY, token);
+  else await SecureStore.deleteItemAsync(TOKEN_KEY);
+}
+
+function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        // ignore
       }
-      API_BASE_URL = clean;
-      return API_BASE_URL;
-    }
-  } catch {
-    // ignore storage errors
-  }
+      reject(new Error('REQUEST_TIMEOUT'));
+    }, timeoutMs);
+  });
 
-  API_BASE_URL = DEFAULT_API_URL;
-  return API_BASE_URL;
+  return Promise.race([
+    fetch(url, { ...init, signal: controller.signal }).finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    abortPromise,
+  ]);
 }
 
-export async function setApiBaseUrl(url: string): Promise<string> {
-  const clean = url.trim().replace(/\/+$/, '');
-  if (!/^https?:\/\//i.test(clean)) {
-    throw new Error('Server URL must start with http:// or https://');
-  }
-  API_BASE_URL = clean;
-  try {
-    await AsyncStorage.setItem(API_URL_KEY, clean);
-  } catch {
-    // ignore storage errors
-  }
-  return API_BASE_URL;
-}
-
-export async function getToken() {
-  return SecureStore.getItemAsync('pm_session_token');
-}
-
-export async function setToken(token: string | null) {
-  if (token) await SecureStore.setItemAsync('pm_session_token', token);
-  else await SecureStore.deleteItemAsync('pm_session_token');
-}
-
-export async function api<T>(path: string, options: RequestInit = {}) {
+export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = await getToken();
-  const headers: any = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((options.headers as Record<string, string>) || {}),
+  };
   if (token) headers.Authorization = `Bearer ${token}`;
+
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+    response = await fetchWithTimeout(`${API_BASE_URL}${path}`, { ...options, headers }, 16000);
   } catch (err: any) {
     const msg = String(err?.message || '');
+    if (/REQUEST_TIMEOUT|abort|timeout/i.test(msg)) {
+      throw new Error('Request timed out. The server may be waking up — please try again.');
+    }
     if (/network request failed|failed to fetch/i.test(msg)) {
       throw new Error(
-        `Cannot reach ${API_BASE_URL}. Start the PC server and use ADB Reverse (127.0.0.1:3000) or same Wi-Fi IP.`
+        'Unable to connect to PookieMatch. Please check your internet connection and try again.'
       );
     }
     throw err;
   }
+
   const data = await response.json().catch(() => ({}));
   if (response.status === 401) {
     await setToken(null);
     throw new Error('Your session expired. Please sign in again.');
   }
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  if (!response.ok) {
+    if (response.status === 404 && (path.startsWith('/api/auth/otp') || path.startsWith('/api/map/memories') || path.startsWith('/api/auth/providers'))) {
+      throw new Error(
+        `Endpoint ${path} returned 404. Deploy the latest server.ts update to Render (${API_BASE_URL}) to enable this feature.`
+      );
+    }
+    if (response.status === 502 || response.status === 503) {
+      throw new Error(
+        data?.error ||
+          'PookieMatch server is waking up or temporarily unavailable. Please try again shortly.'
+      );
+    }
+    throw new Error(data.error || `Request failed (${response.status})`);
+  }
   return data as T;
 }
 
-export async function getWebSocketUrl() {
+export async function getWebSocketUrl(): Promise<string> {
   const token = await getToken();
   const wsBase = API_BASE_URL.replace(/^http(s?):\/\//i, (_: string, s: string) =>
     s ? 'wss://' : 'ws://'
   );
   return `${wsBase}/ws${token ? `?token=${encodeURIComponent(token)}` : ''}`;
 }
-

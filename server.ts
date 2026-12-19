@@ -3,7 +3,9 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import http from 'http';
 import crypto from 'crypto';
 import fs from 'fs';
+import { Pool } from 'pg';
 import path from 'path';
+import { pathToFileURL } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -14,11 +16,33 @@ import {
   createDemoProfiles,
   createSeedUsers,
 } from './server/demoData.js';
+import {
+  applyVerificationDecision,
+  createProviderVerificationSession,
+  evaluateVerificationExpiry,
+  getAgeVerificationProviderConfig,
+  isTrustedAdultVerified,
+  parseProviderWebhookPayload,
+  ProviderConfigError,
+  refreshProviderVerificationStatus,
+  verifyProviderWebhookSignature,
+} from './server/ageVerification.js';
+import { runPostgresAgeVerificationMigration } from './server/migration.js';
 import type {
+  AgeVerificationProviderId,
+  AgeVerificationWebhookEvent,
   ArcadeGameId,
+  AuthProviderId,
   ChatMessage,
   DiscoverProfile,
   FriendMapPresence,
+  MapDropRecord,
+  MapFootstepRecord,
+  MapMemoryKind,
+  MapMemoryRecord,
+  MapReactionType,
+  MapVisibility,
+  MapVisitRecord,
   MatchRecord,
   PublicProfileSummary,
   SocialMapVenue,
@@ -32,11 +56,39 @@ import type {
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_FILE = path.join(DATA_DIR, 'pookiematch-db.json');
+const DATA_DIR = (() => {
+  const configured = process.env.DATA_DIR?.trim();
+  if (configured) {
+    try {
+      fs.mkdirSync(configured, { recursive: true });
+      return path.resolve(configured);
+    } catch {
+      // Fallback to workspace data directory if configured path is unwritable locally
+    }
+  }
+  return path.resolve(process.cwd(), 'data');
+})();
+const DB_FILE = process.env.DB_FILE?.trim() ? path.resolve(process.env.DB_FILE.trim()) : path.join(DATA_DIR, 'pookiematch-db.json');
 const TILE_CACHE_DIR = path.join(DATA_DIR, 'tile-cache');
+const DEMO_ALLOWED = !IS_PROD || process.env.ALLOW_DEMO_LOGIN === 'true';
+let pool: Pool | null = null;
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+function getPgPool(): Pool {
+  if (!pool) {
+    pool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: process.env.DATABASE_URL?.includes('localhost') || process.env.DATABASE_URL?.includes('127.0.0.1')
+        ? undefined
+        : { rejectUnauthorized: false },
+      max: 10,
+      connectionTimeoutMillis: 10000,
+    });
+  }
+  return pool;
+}
+
+
+fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
 fs.mkdirSync(TILE_CACHE_DIR, { recursive: true });
 
 interface StoredUser extends UserProfile {
@@ -58,7 +110,7 @@ interface ReportRecord {
   createdAt: number;
 }
 
-interface DatabaseSchema {
+export interface DatabaseSchema {
   users: StoredUser[];
   sessions: SessionRecord[];
   swipes: SwipeRecord[];
@@ -66,8 +118,14 @@ interface DatabaseSchema {
   messages: ChatMessage[];
   syncSessions: SyncSession[];
   venueObjects: Record<string, VenueObject3D[]>;
+  mapMemories: MapMemoryRecord[];
+  mapDrops: MapDropRecord[];
+  mapFootsteps: MapFootstepRecord[];
+  mapVisits: MapVisitRecord[];
   reports: ReportRecord[];
   arcadeStats: Record<string, { gamesPlayed: number; wins: number; lastPlayedAt: number }>;
+  ageVerificationEvents?: AgeVerificationWebhookEvent[];
+  schemaMigrations?: Array<{ name: string; appliedAt: number }>;
 }
 
 const DEMO_PROFILES = createDemoProfiles();
@@ -119,69 +177,94 @@ function createInitialDb(): DatabaseSchema {
     messages: initialMessages,
     syncSessions: [],
     venueObjects: {},
+    mapMemories: [],
+    mapDrops: [],
+    mapFootsteps: [],
+    mapVisits: [],
     reports: [],
     arcadeStats: {},
+    ageVerificationEvents: [],
+    schemaMigrations: [],
   };
 }
 
-function loadDb(): DatabaseSchema {
-  if (!fs.existsSync(DB_FILE)) {
-    const initial = createInitialDb();
-    saveDbSync(initial);
-    return initial;
+async function loadDbFromPostgres(): Promise<DatabaseSchema> {
+  const result = await getPgPool().query(
+    'SELECT data FROM pookiematch_state WHERE id = 1'
+  );
+
+  if (result.rows.length !== 1) {
+    throw new Error('PostgreSQL state row missing. Refusing demo fallback.');
   }
-  try {
-    const raw = fs.readFileSync(DB_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<DatabaseSchema>;
-    const fallback = createInitialDb();
-    return {
-      users: parsed.users && parsed.users.length > 0 ? parsed.users : fallback.users,
-      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-      swipes: Array.isArray(parsed.swipes) ? parsed.swipes : [],
-      matches: Array.isArray(parsed.matches) ? parsed.matches : fallback.matches,
-      messages: Array.isArray(parsed.messages) ? parsed.messages : fallback.messages,
-      syncSessions: Array.isArray(parsed.syncSessions) ? parsed.syncSessions : [],
-      venueObjects: parsed.venueObjects && typeof parsed.venueObjects === 'object' ? parsed.venueObjects : {},
-      reports: Array.isArray(parsed.reports) ? parsed.reports : [],
-      arcadeStats: parsed.arcadeStats && typeof parsed.arcadeStats === 'object' ? parsed.arcadeStats : {},
-    };
-  } catch {
-    const fresh = createInitialDb();
-    saveDbSync(fresh);
-    return fresh;
+
+  const data = typeof result.rows[0].data === 'string'
+    ? JSON.parse(result.rows[0].data)
+    : result.rows[0].data;
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Invalid PostgreSQL database state.');
   }
+
+  const arrays = ['users', 'sessions', 'swipes', 'matches', 'messages', 'syncSessions', 'mapMemories', 'mapDrops', 'mapFootsteps', 'mapVisits', 'reports'];
+  for (const key of arrays) {
+    if (!Array.isArray(data[key])) throw new Error('Invalid database field: ' + key);
+  }
+
+  for (const key of ['venueObjects', 'arcadeStats']) {
+    if (!data[key] || typeof data[key] !== 'object' || Array.isArray(data[key])) {
+      throw new Error('Invalid database field: ' + key);
+    }
+  }
+
+  if (!Array.isArray(data.ageVerificationEvents)) {
+    data.ageVerificationEvents = [];
+  }
+  if (!Array.isArray(data.schemaMigrations)) {
+    data.schemaMigrations = [];
+  }
+
+  if (data.users.length === 0) throw new Error('Users array is empty.');
+  return data as DatabaseSchema;
 }
 
 let writeQueue: Promise<void> = Promise.resolve();
-function saveDbSync(data: DatabaseSchema): void {
-  const tmpFile = `${DB_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf-8');
-  fs.renameSync(tmpFile, DB_FILE);
+let db!: DatabaseSchema;
+let customPersistFn: (() => Promise<void>) | null = null;
+
+async function saveDbToPostgres(): Promise<void> {
+  const result = await getPgPool().query(
+    'UPDATE pookiematch_state SET data = $1::jsonb, updated_at = NOW() WHERE id = 1',
+    [JSON.stringify(db)]
+  );
+
+  if (result.rowCount !== 1) {
+    throw new Error('PostgreSQL state row missing. Save refused.');
+  }
 }
 
-function persistDb(): void {
-  writeQueue = writeQueue
-    .then(async () => {
-      const tmpFile = `${DB_FILE}.tmp`;
-      await fs.promises.writeFile(tmpFile, JSON.stringify(db, null, 2), 'utf-8');
-      await fs.promises.rename(tmpFile, DB_FILE);
-    })
+function persistDb(): Promise<void> {
+  const operation = writeQueue
     .catch((err) => {
-      console.error('Failed to persist DB:', err);
-    });
-}
+      console.error('Previous PostgreSQL save failed; retrying with current state:', err);
+    })
+    .then(() => (customPersistFn ? customPersistFn() : saveDbToPostgres()));
 
-const db = loadDb();
+  writeQueue = operation;
+  return operation;
+}
 
 function sanitizeUser(u: StoredUser): UserProfile {
   const { passwordHash: _ignored, ...rest } = u;
+  const trustedVerified = isTrustedAdultVerified(u);
   return {
     ...rest,
+    adultVerified: trustedVerified,
     online: isUserOnline(u.id),
   };
 }
 
 function toPublicSummary(u: StoredUser): PublicProfileSummary {
+  const trustedVerified = isTrustedAdultVerified(u);
   return {
     id: u.id,
     name: u.name,
@@ -190,7 +273,7 @@ function toPublicSummary(u: StoredUser): PublicProfileSummary {
     interests: u.interests,
     photos: u.photos,
     city: u.city,
-    verificationStatus: u.verificationStatus,
+    verificationStatus: trustedVerified ? 'VERIFIED' : u.verificationStatus,
     isDemo: Boolean(u.isDemo),
     avatarConfig: u.avatarConfig,
     activityStatus: u.activityStatus,
@@ -290,6 +373,10 @@ interface AuthedRequest extends Request {
   sessionToken?: string;
 }
 
+interface RawBodyRequest extends Request {
+  rawBody?: Buffer;
+}
+
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const token = extractToken(req);
   const user = getAuthenticatedUser(token);
@@ -297,12 +384,39 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  if (!user.adultVerified || user.age < 18) {
-    res.status(403).json({ error: 'Verified 18+ adult status is required.' });
-    return;
+  if (evaluateVerificationExpiry(user)) {
+    void persistDb().catch(() => {});
   }
   req.user = user;
   req.sessionToken = token || undefined;
+  next();
+}
+
+function requireAdultVerified(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const user = req.user;
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (evaluateVerificationExpiry(user)) {
+    void persistDb().catch(() => {});
+  }
+  if (!isTrustedAdultVerified(user)) {
+    res.status(403).json({
+      error:
+        user.verificationStatus === 'PENDING' || user.verificationStatus === 'REVIEW_REQUIRED'
+          ? 'Your 18+ age verification is still in progress. Dating features unlock once confirmed.'
+          : user.verificationStatus === 'EXPIRED'
+          ? 'Your 18+ age verification has expired. Please re-verify to continue.'
+          : user.verificationStatus === 'REJECTED'
+          ? '18+ age verification was not approved. Complete verification before accessing dating features.'
+          : 'Genuine third-party 18+ age verification is required before accessing dating features.',
+      code: 'AGE_VERIFICATION_REQUIRED',
+      verificationStatus: user.verificationStatus,
+      adultVerified: false,
+    });
+    return;
+  }
   next();
 }
 
@@ -349,7 +463,9 @@ function getMutualFriendIds(userId: string): string[] {
 }
 
 function canViewerSeeLocation(owner: StoredUser, viewerId: string): boolean {
-  if (!owner.adultVerified || owner.age < 18) return false;
+  if (!isTrustedAdultVerified(owner)) return false;
+  const viewer = db.users.find((u) => u.id === viewerId);
+  if (!isTrustedAdultVerified(viewer)) return false;
   const lp = owner.locationPrivacy;
   if (!lp.sharingEnabled || lp.ghostMode) return false;
   if (lp.lastLat == null || lp.lastLng == null || !lp.lastUpdatedAt) return false;
@@ -377,13 +493,13 @@ function seedVenueObjectsIfEmpty(venueId: string): VenueObject3D[] {
     pos: [number, number, number];
     rotY: number;
   }> = [
-    { catalogId: 'cat-key', pos: [-3.8, 0, 2.6], rotY: 0.4 },
-    { catalogId: 'cat-chest', pos: [3.6, 0, -2.4], rotY: -0.5 },
-    { catalogId: 'cat-heart', pos: [0.4, 0, 3.2], rotY: 0 },
-    { catalogId: 'cat-star', pos: [-2.8, 0, -3.1], rotY: 0.8 },
-    { catalogId: 'cat-gift', pos: [2.5, 0, 2.4], rotY: 0.2 },
-    { catalogId: 'cat-sticker-heart', pos: [0, 0, -3.8], rotY: 0 },
-  ];
+      { catalogId: 'cat-key', pos: [-3.8, 0, 2.6], rotY: 0.4 },
+      { catalogId: 'cat-chest', pos: [3.6, 0, -2.4], rotY: -0.5 },
+      { catalogId: 'cat-heart', pos: [0.4, 0, 3.2], rotY: 0 },
+      { catalogId: 'cat-star', pos: [-2.8, 0, -3.1], rotY: 0.8 },
+      { catalogId: 'cat-gift', pos: [2.5, 0, 2.4], rotY: 0.2 },
+      { catalogId: 'cat-sticker-heart', pos: [0, 0, -3.8], rotY: 0 },
+    ];
 
   const seeded: VenueObject3D[] = starterSpecs.map((spec, idx) => {
     const cat = COLLECTIBLE_CATALOG.find((c) => c.id === spec.catalogId) || COLLECTIBLE_CATALOG[0];
@@ -723,8 +839,8 @@ async function fetchNearbyVenues(
       !query
         ? true
         : v.name.toLowerCase().includes(query.toLowerCase()) ||
-          v.address.toLowerCase().includes(query.toLowerCase()) ||
-          v.category.includes(query.toLowerCase())
+        v.address.toLowerCase().includes(query.toLowerCase()) ||
+        v.category.includes(query.toLowerCase())
     )
     .sort((a, b) => (a.distanceKm ?? 0) - (b.distanceKm ?? 0));
 
@@ -747,9 +863,16 @@ const CITY_DIRECTORY: Array<{ name: string; lat: number; lng: number }> = [
   { name: 'Tokyo', lat: 35.6762, lng: 139.6503 },
 ];
 
-async function startServer() {
+export interface PookieServerOptions {
+  enableVite?: boolean;
+  demoEnabled?: boolean;
+}
+
+export async function createPookieExpressServer(opts: PookieServerOptions = {}) {
   const app = express();
   app.set('trust proxy', 1);
+  const allowDemoLogin = opts.demoEnabled ?? DEMO_ALLOWED;
+  const mountStaticOrVite = opts.enableVite ?? true;
 
   const allowedOrigins = new Set<string>(
     [
@@ -763,7 +886,17 @@ async function startServer() {
   // Security headers & CORS
   app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (origin && (allowedOrigins.size === 0 || allowedOrigins.has(origin) || origin.includes('localhost') || origin.includes('.run.app'))) {
+    if (
+      origin &&
+      (allowedOrigins.size === 0 ||
+        allowedOrigins.has(origin) ||
+        origin.includes('localhost') ||
+        origin.includes('127.0.0.1') ||
+        origin.startsWith('capacitor://') ||
+        origin.startsWith('ionic://') ||
+        origin.includes('.onrender.com') ||
+        origin.includes('.run.app'))
+    ) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -782,17 +915,28 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '20mb' }));
+  app.use(
+    express.json({
+      limit: '20mb',
+      verify: (req, _res, buf) => {
+        (req as RawBodyRequest).rawBody = Buffer.from(buf);
+      },
+    })
+  );
 
   // Health Check
   app.get('/api/health', (_req, res) => {
     const tileCfg = getMapProviderConfig();
+    const ageCfg = getAgeVerificationProviderConfig();
     let wsConnections = 0;
     for (const set of wsClients.values()) wsConnections += set.size;
     res.json({
       ok: true,
       env: IS_PROD ? 'production' : 'development',
       mapProvider: tileCfg.provider,
+      ageVerificationConfigured: ageCfg.configured,
+      ageVerificationProvider: ageCfg.activeProvider,
+      demoLoginAllowed: allowDemoLogin,
       wsConnections,
       usersCount: db.users.length,
       demoProfilesCount: DEMO_PROFILES.length,
@@ -800,52 +944,157 @@ async function startServer() {
     });
   });
 
-  // Auth Endpoints
-  app.post('/api/auth/register', rateLimit('auth', 20, 60_000), (req, res) => {
-    const { name, email, password, age, adultConfirmed, city } = req.body || {};
-    const parsedAge = Number(age);
-    if (!name || typeof name !== 'string' || name.trim().length < 2) {
-      res.status(400).json({ error: 'Please enter your first name (at least 2 characters).' });
-      return;
-    }
-    if (!email || typeof email !== 'string' || !email.includes('@')) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-    if (!password || typeof password !== 'string' || password.length < 6) {
-      res.status(400).json({ error: 'Password must be at least 6 characters.' });
-      return;
-    }
-    if (!Number.isFinite(parsedAge) || parsedAge < 18 || adultConfirmed !== true) {
-      res.status(403).json({ error: 'Access denied: PookieMatch 2.0 is strictly restricted to verified adults aged 18+.' });
-      return;
-    }
-    const cleanEmail = email.trim().toLowerCase();
-    if (db.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
-      return;
+  // Auth Endpoints & Identity Providers (Email/Password, Google OAuth, Mobile SMS OTP)
+  const OTP_SECRET = process.env.OTP_HMAC_SECRET || crypto.randomBytes(32).toString('hex');
+  interface OtpChallenge {
+    codeHash: string;
+    expiresAt: number;
+    lastSentAt: number;
+    attempts: number;
+  }
+  const otpChallenges = new Map<string, OtpChallenge>();
+
+  function getGoogleClientIds(): string[] {
+    return [
+      process.env.GOOGLE_CLIENT_ID || '',
+      process.env.GOOGLE_WEB_CLIENT_ID || '',
+      process.env.GOOGLE_ANDROID_CLIENT_ID || '',
+      ...(process.env.GOOGLE_ALLOWED_CLIENT_IDS ? process.env.GOOGLE_ALLOWED_CLIENT_IDS.split(',') : []),
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function getSmsProviderInfo(): { configured: boolean; provider: 'twilio' | 'msg91' | null; missingEnv: string[] } {
+    const twilioReady = Boolean(
+      process.env.TWILIO_ACCOUNT_SID &&
+      process.env.TWILIO_AUTH_TOKEN &&
+      (process.env.TWILIO_FROM_NUMBER || process.env.TWILIO_MESSAGING_SERVICE_SID)
+    );
+    if (twilioReady) return { configured: true, provider: 'twilio', missingEnv: [] };
+    const msg91Ready = Boolean(process.env.MSG91_AUTH_KEY && process.env.MSG91_TEMPLATE_ID);
+    if (msg91Ready) return { configured: true, provider: 'msg91', missingEnv: [] };
+    return {
+      configured: false,
+      provider: null,
+      missingEnv: [
+        'TWILIO_ACCOUNT_SID',
+        'TWILIO_AUTH_TOKEN',
+        'TWILIO_FROM_NUMBER (or MSG91_AUTH_KEY + MSG91_TEMPLATE_ID)',
+      ],
+    };
+  }
+
+  function normalizePhoneNumber(countryCodeRaw: unknown, phoneRaw: unknown): string | null {
+    const cc = String(countryCodeRaw || '+91').replace(/[^\d+]/g, '');
+    const digits = String(phoneRaw || '').replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 14) return null;
+    const prefix = cc.startsWith('+') ? cc : `+${cc || '91'}`;
+    const full = `${prefix}${digits}`;
+    return /^\+[1-9]\d{7,14}$/.test(full) ? full : null;
+  }
+
+  function hashOtpCode(phone: string, code: string): string {
+    return crypto.createHmac('sha256', OTP_SECRET).update(`${phone}:${code}`).digest('hex');
+  }
+
+  async function dispatchSmsOtp(phone: string, code: string): Promise<{ ok: boolean; error?: string }> {
+    const info = getSmsProviderInfo();
+    if (!info.configured) {
+      return {
+        ok: false,
+        error: `SMS provider not configured. Set ${info.missingEnv.join(', ')} in server environment variables.`,
+      };
     }
 
+    if (info.provider === 'twilio') {
+      const sid = process.env.TWILIO_ACCOUNT_SID!;
+      const token = process.env.TWILIO_AUTH_TOKEN!;
+      const params = new URLSearchParams({
+        To: phone,
+        Body: `Your PookieMatch verification code is ${code}. It expires in 5 minutes.`,
+      });
+      if (process.env.TWILIO_MESSAGING_SERVICE_SID) {
+        params.set('MessagingServiceSid', process.env.TWILIO_MESSAGING_SERVICE_SID);
+      } else {
+        params.set('From', process.env.TWILIO_FROM_NUMBER!);
+      }
+      const auth = Buffer.from(`${sid}:${token}`).toString('base64');
+      const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+      });
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as { message?: string };
+        return { ok: false, error: body.message || `SMS gateway error (${resp.status}).` };
+      }
+      return { ok: true };
+    }
+
+    const resp = await fetch('https://control.msg91.com/api/v5/otp', {
+      method: 'POST',
+      headers: {
+        authkey: process.env.MSG91_AUTH_KEY!,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        template_id: process.env.MSG91_TEMPLATE_ID!,
+        mobile: phone.replace(/^\+/, ''),
+        otp: code,
+      }),
+    });
+    if (!resp.ok) {
+      const body = (await resp.json().catch(() => ({}))) as { message?: string };
+      return { ok: false, error: body.message || `MSG91 gateway error (${resp.status}).` };
+    }
+    return { ok: true };
+  }
+
+  function buildNewStoredUser(opts: {
+    email: string;
+    name: string;
+    age: number;
+    city?: string;
+    passwordHash?: string;
+    phone?: string;
+    googleSub?: string;
+    photo?: string;
+    provider: 'email' | 'google' | 'phone';
+  }): StoredUser {
     const now = Date.now();
-    const newUser: StoredUser = {
+    const safeName = opts.name.trim() || 'Explorer';
+    const svgInitials = `data:image/svg+xml;utf8,${encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 540"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ec4899"/><stop offset="100%" stop-color="#8b5cf6"/></linearGradient></defs><rect width="420" height="540" fill="url(#g)"/><text x="210" y="290" text-anchor="middle" font-family="sans-serif" font-size="110" font-weight="800" fill="#ffffff">${safeName.slice(0, 2).toUpperCase()}</text></svg>`
+    )}`;
+    return {
       id: `user-${crypto.randomUUID().slice(0, 8)}`,
-      email: cleanEmail,
-      passwordHash: hashPassword(password),
-      name: name.trim(),
-      age: parsedAge,
-      adultVerified: true,
-      bio: 'New to PookieMatch 2.0! Ready for Compatibility Sync & Social Map treasure hunts.',
+      email: opts.email,
+      ...(opts.phone ? { phone: opts.phone } : {}),
+      ...(opts.googleSub ? { googleSub: opts.googleSub } : {}),
+      authProviders: [opts.provider],
+      passwordHash: opts.passwordHash || hashPassword(crypto.randomBytes(24).toString('hex')),
+      name: safeName,
+      age: opts.age,
+      adultVerified: false,
+      bio: 'New to PookieMatch 2.0! Complete 18+ age verification to start discovering matches.',
       interests: ['Coffee Dates', 'Arcade', 'Music'],
-      photos: [
-        `data:image/svg+xml;utf8,${encodeURIComponent(
-          `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 540"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ec4899"/><stop offset="100%" stop-color="#8b5cf6"/></linearGradient></defs><rect width="420" height="540" fill="url(#g)"/><text x="210" y="290" text-anchor="middle" font-family="sans-serif" font-size="110" font-weight="800" fill="#ffffff">${name.trim().slice(0, 2).toUpperCase()}</text></svg>`
-        )}`,
-      ],
-      city: typeof city === 'string' && city.trim() ? city.trim() : 'Mumbai',
-      verificationStatus: 'verified',
+      photos: [opts.photo || svgInitials],
+      city: opts.city && opts.city.trim() ? opts.city.trim() : 'Mumbai',
+      verificationStatus: 'NOT_STARTED',
+      ageVerificationProvider: null,
+      providerVerificationReference: null,
+      providerVerificationUrl: null,
+      verifiedAt: null,
+      verificationExpiresAt: null,
+      verificationUpdatedAt: now,
+      verificationRejectionReason: null,
       isDemo: false,
       points: 100,
-      badges: ['Verified 18+'],
+      badges: [],
       treasureInventory: [],
       themePreference: 'system',
       avatarConfig: {
@@ -886,16 +1135,154 @@ async function startServer() {
       lastSeenAt: now,
       createdAt: now,
     };
+  }
 
-    db.users.push(newUser);
+  async function issueUserSession(user: StoredUser, res: Response, req: Request, statusCode = 200): Promise<void> {
+    const now = Date.now();
     const token = crypto.randomBytes(32).toString('hex');
-    db.sessions.push({ token, userId: newUser.id, createdAt: now, expiresAt: now + 14 * 86400_000 });
-    persistDb();
+    db.sessions = db.sessions.filter((session) => session.expiresAt > now);
+    db.sessions.push({ token, userId: user.id, createdAt: now, expiresAt: now + 14 * 86400_000 });
+    user.lastSeenAt = now;
+
+    try {
+      await persistDb();
+    } catch (err) {
+      console.error('Failed to persist new user session:', err);
+      res.status(503).json({ error: 'Unable to save your session. Please try again.' });
+      return;
+    }
+
     setSessionCookie(res, req, token);
-    res.status(201).json({ user: sanitizeUser(newUser), token });
+    res.status(statusCode).json({ user: sanitizeUser(user), token, expiresAt: now + 14 * 86400_000 });
+  }
+
+  app.get('/api/auth/providers', (_req, res) => {
+    const googleIds = getGoogleClientIds();
+    const sms = getSmsProviderInfo();
+    const ageCfg = getAgeVerificationProviderConfig();
+    const webClientId = process.env.GOOGLE_WEB_CLIENT_ID || googleIds[0] || '';
+    const webBridgeConfigured = Boolean(webClientId && process.env.GOOGLE_WEB_CLIENT_SECRET);
+    res.json({
+      googleConfigured: googleIds.length > 0,
+      googleClientId: webClientId || null,
+      googleWebBridgeConfigured: webBridgeConfigured,
+      otpConfigured: sms.configured,
+      otpProvider: sms.provider,
+      ageVerificationConfigured: ageCfg.configured,
+      ageVerificationProvider: ageCfg.activeProvider,
+      demoLoginAllowed: allowDemoLogin,
+    });
   });
 
-  app.post('/api/auth/login', rateLimit('auth', 25, 60_000), (req, res) => {
+  app.get('/api/auth/google/start', (req, res) => {
+    const clientId = (process.env.GOOGLE_WEB_CLIENT_ID || getGoogleClientIds()[0] || '').trim();
+    const clientSecret = (process.env.GOOGLE_WEB_CLIENT_SECRET || '').trim();
+    if (!clientId || !clientSecret) {
+      res.status(503).json({
+        error: 'Google OAuth mobile bridge requires GOOGLE_WEB_CLIENT_ID and GOOGLE_WEB_CLIENT_SECRET configured on the server.',
+        missingConfig: ['GOOGLE_WEB_CLIENT_ID', 'GOOGLE_WEB_CLIENT_SECRET'],
+      });
+      return;
+    }
+    const baseUrl =
+      (process.env.APP_URL || '').trim().replace(/\/+$/, '') ||
+      `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`;
+    const callbackUrl = `${baseUrl}/api/auth/google/callback`;
+    const state = Buffer.from(
+      JSON.stringify({ platform: req.query.platform === 'mobile' ? 'mobile' : 'web', ts: Date.now() })
+    ).toString('base64url');
+    const url =
+      'https://accounts.google.com/o/oauth2/v2/auth?' +
+      new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: callbackUrl,
+        response_type: 'code',
+        scope: 'openid email profile',
+        access_type: 'online',
+        prompt: 'select_account',
+        state,
+      }).toString();
+    res.redirect(url);
+  });
+
+  app.get('/api/auth/google/callback', async (req, res) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const errParam = typeof req.query.error === 'string' ? req.query.error : '';
+    if (errParam || !code) {
+      res.redirect(`pookiematch://auth/google?error=${encodeURIComponent(errParam || 'cancelled')}`);
+      return;
+    }
+    const clientId = (process.env.GOOGLE_WEB_CLIENT_ID || getGoogleClientIds()[0] || '').trim();
+    const clientSecret = (process.env.GOOGLE_WEB_CLIENT_SECRET || '').trim();
+    if (!clientId || !clientSecret) {
+      res.redirect(`pookiematch://auth/google?error=${encodeURIComponent('Google OAuth is not configured on server')}`);
+      return;
+    }
+    const baseUrl =
+      (process.env.APP_URL || '').trim().replace(/\/+$/, '') ||
+      `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`;
+    const callbackUrl = `${baseUrl}/api/auth/google/callback`;
+    try {
+      const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: callbackUrl,
+          grant_type: 'authorization_code',
+        }).toString(),
+      });
+      const tokenData = (await tokenResp.json().catch(() => ({}))) as { id_token?: string; error?: string };
+      if (!tokenResp.ok || !tokenData.id_token) {
+        res.redirect(`pookiematch://auth/google?error=${encodeURIComponent(tokenData.error || 'Token exchange failed')}`);
+        return;
+      }
+      res.redirect(`pookiematch://auth/google?id_token=${encodeURIComponent(tokenData.id_token)}`);
+    } catch {
+      res.redirect(`pookiematch://auth/google?error=${encodeURIComponent('Google token exchange failed')}`);
+    }
+  });
+
+  app.post('/api/auth/register', rateLimit('auth', 20, 60_000), async (req, res) => {
+    const { name, email, password, age, adultConfirmed, city } = req.body || {};
+    const parsedAge = Number(age);
+    if (!name || typeof name !== 'string' || name.trim().length < 2) {
+      res.status(400).json({ error: 'Please enter your first name (at least 2 characters).' });
+      return;
+    }
+    if (!email || typeof email !== 'string' || !email.includes('@')) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (!password || typeof password !== 'string' || password.length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    if (!Number.isFinite(parsedAge) || parsedAge < 18 || adultConfirmed !== true) {
+      res.status(403).json({ error: 'Access denied: PookieMatch 2.0 is strictly restricted to verified adults aged 18+.' });
+      return;
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    if (db.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+
+    const newUser = buildNewStoredUser({
+      email: cleanEmail,
+      name,
+      age: parsedAge,
+      city: typeof city === 'string' ? city : undefined,
+      passwordHash: hashPassword(password),
+      provider: 'email',
+    });
+    db.users.push(newUser);
+    await issueUserSession(newUser, res, req, 201);
+  });
+
+  app.post('/api/auth/login', rateLimit('auth', 25, 60_000), async (req, res) => {
     const { email, password } = req.body || {};
     if (!email || !password) {
       res.status(400).json({ error: 'Email and password are required.' });
@@ -907,20 +1294,223 @@ async function startServer() {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
-    if (!user.adultVerified || user.age < 18) {
-      res.status(403).json({ error: 'Only verified 18+ adults can sign in.' });
-      return;
-    }
-    const now = Date.now();
-    const token = crypto.randomBytes(32).toString('hex');
-    db.sessions.push({ token, userId: user.id, createdAt: now, expiresAt: now + 14 * 86400_000 });
-    user.lastSeenAt = now;
-    persistDb();
-    setSessionCookie(res, req, token);
-    res.json({ user: sanitizeUser(user), token });
+    await issueUserSession(user, res, req);
   });
 
-  app.post('/api/auth/demo-login', (req, res) => {
+  app.post('/api/auth/google', rateLimit('auth', 20, 60_000), async (req, res) => {
+    const allowedClientIds = getGoogleClientIds();
+    if (allowedClientIds.length === 0) {
+      res.status(503).json({
+        error: 'Google Sign-In is not configured on the server yet. Set GOOGLE_CLIENT_ID in environment variables.',
+        missingConfig: ['GOOGLE_CLIENT_ID'],
+      });
+      return;
+    }
+    const { idToken, adultConfirmed, city, age } = req.body || {};
+    if (!idToken || typeof idToken !== 'string') {
+      res.status(400).json({ error: 'A valid Google ID token is required.' });
+      return;
+    }
+
+    let tokenInfo: {
+      sub?: string;
+      aud?: string;
+      email?: string;
+      email_verified?: string | boolean;
+      name?: string;
+      picture?: string;
+      exp?: string;
+    };
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const resp = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) {
+        res.status(401).json({ error: 'Google token verification failed.' });
+        return;
+      }
+      tokenInfo = (await resp.json()) as typeof tokenInfo;
+    } catch {
+      res.status(502).json({ error: 'Unable to verify Google identity right now.' });
+      return;
+    }
+
+    const emailVerified = tokenInfo.email_verified === true || tokenInfo.email_verified === 'true';
+    const expMs = Number(tokenInfo.exp || 0) * 1000;
+    if (!tokenInfo.sub || !tokenInfo.email || !emailVerified || !tokenInfo.aud || !allowedClientIds.includes(tokenInfo.aud) || (expMs && Date.now() > expMs)) {
+      res.status(401).json({ error: 'Google account verification failed or client ID mismatch.' });
+      return;
+    }
+
+    const cleanEmail = tokenInfo.email.trim().toLowerCase();
+    let user = db.users.find((u) => u.googleSub === tokenInfo.sub);
+    if (!user) {
+      const emailMatchedUser = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
+      if (emailMatchedUser) {
+        if (emailMatchedUser.googleSub && emailMatchedUser.googleSub !== tokenInfo.sub) {
+          res.status(409).json({
+            error: 'This email is already linked to a different Google identity.',
+          });
+          return;
+        }
+        // Link only after server verified email_verified === true from Google
+        emailMatchedUser.googleSub = tokenInfo.sub;
+        const providers = new Set<AuthProviderId>(emailMatchedUser.authProviders || ['email']);
+        providers.add('google');
+        emailMatchedUser.authProviders = Array.from(providers);
+        user = emailMatchedUser;
+      }
+    }
+
+    if (!user) {
+      const parsedAge = Number(age) || 22;
+      if (adultConfirmed !== true || parsedAge < 18) {
+        res.status(403).json({ error: 'Please confirm you are 18+ to create your account with Google.', requiresAdultConsent: true });
+        return;
+      }
+      user = buildNewStoredUser({
+        email: cleanEmail,
+        name: tokenInfo.name || cleanEmail.split('@')[0],
+        age: parsedAge,
+        city: typeof city === 'string' ? city : undefined,
+        googleSub: tokenInfo.sub,
+        photo: typeof tokenInfo.picture === 'string' && tokenInfo.picture.startsWith('https://') ? tokenInfo.picture : undefined,
+        provider: 'google',
+      });
+      db.users.push(user);
+    }
+
+    await issueUserSession(user, res, req);
+  });
+
+  app.post('/api/auth/otp/send', rateLimit('otp-send', 10, 60_000), async (req, res) => {
+    const { countryCode, phone } = req.body || {};
+    const normalized = normalizePhoneNumber(countryCode || '+91', phone);
+    if (!normalized) {
+      res.status(400).json({ error: 'Please enter a valid mobile number.' });
+      return;
+    }
+
+    const smsInfo = getSmsProviderInfo();
+    if (!smsInfo.configured) {
+      res.status(503).json({
+        error: `Real SMS OTP requires server SMS credentials (${smsInfo.missingEnv.join(', ')}).`,
+        missingConfig: smsInfo.missingEnv,
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const existing = otpChallenges.get(normalized);
+    if (existing && now - existing.lastSentAt < 60_000) {
+      const waitSec = Math.ceil((60_000 - (now - existing.lastSentAt)) / 1000);
+      res.status(429).json({ error: `Please wait ${waitSec}s before requesting another OTP.`, retryAfterSec: waitSec });
+      return;
+    }
+
+    const code = String(crypto.randomInt(100000, 999999));
+    const delivery = await dispatchSmsOtp(normalized, code);
+    if (!delivery.ok) {
+      res.status(502).json({ error: delivery.error || 'Failed to deliver OTP SMS.' });
+      return;
+    }
+
+    otpChallenges.set(normalized, {
+      codeHash: hashOtpCode(normalized, code),
+      expiresAt: now + 5 * 60_000,
+      lastSentAt: now,
+      attempts: 0,
+    });
+    res.json({ ok: true, phone: normalized, cooldownSec: 60, expiresInSec: 300 });
+  });
+
+  app.post('/api/auth/otp/verify', rateLimit('otp-verify', 15, 60_000), async (req, res) => {
+    const { countryCode, phone, code, name, adultConfirmed, age, city } = req.body || {};
+    const normalized = normalizePhoneNumber(countryCode || '+91', phone);
+    const cleanCode = String(code || '').trim();
+    if (!normalized || !/^\d{6}$/.test(cleanCode)) {
+      res.status(400).json({ error: 'Valid mobile number and 6-digit OTP are required.' });
+      return;
+    }
+
+    const challenge = otpChallenges.get(normalized);
+    const now = Date.now();
+    if (!challenge || now > challenge.expiresAt) {
+      otpChallenges.delete(normalized);
+      res.status(400).json({ error: 'OTP has expired or was not requested. Please send a new code.' });
+      return;
+    }
+    if (challenge.attempts >= 5) {
+      otpChallenges.delete(normalized);
+      res.status(429).json({ error: 'Too many invalid OTP attempts. Please request a new code.' });
+      return;
+    }
+    challenge.attempts += 1;
+
+    const candidateHash = hashOtpCode(normalized, cleanCode);
+    const matched = crypto.timingSafeEqual(Buffer.from(challenge.codeHash, 'hex'), Buffer.from(candidateHash, 'hex'));
+    if (!matched) {
+      res.status(401).json({ error: 'Incorrect OTP code. Please try again.' });
+      return;
+    }
+
+    otpChallenges.delete(normalized);
+
+    let user = db.users.find((u) => u.phone === normalized);
+    if (!user) {
+      const parsedAge = Number(age) || 22;
+      if (adultConfirmed !== true || parsedAge < 18) {
+        res.status(403).json({
+          error: 'Confirm you are 18+ to create an account with your mobile number.',
+          requiresAdultConsent: true,
+        });
+        return;
+      }
+      const displayName = typeof name === 'string' && name.trim().length >= 2 ? name.trim() : `Explorer ${normalized.slice(-4)}`;
+      user = buildNewStoredUser({
+        email: `phone.${normalized.replace(/\+/g, '')}@phone.pookiematch.local`,
+        name: displayName,
+        age: parsedAge,
+        city: typeof city === 'string' ? city : undefined,
+        phone: normalized,
+        provider: 'phone',
+      });
+      db.users.push(user);
+    }
+
+    await issueUserSession(user, res, req);
+  });
+
+  app.post('/api/auth/refresh', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const now = Date.now();
+    const token = req.sessionToken!;
+    const session = db.sessions.find((s) => s.token === token && s.userId === user.id);
+    if (session) {
+      session.expiresAt = now + 14 * 86400_000;
+    }
+    user.lastSeenAt = now;
+    try {
+      await persistDb();
+    } catch (err) {
+      console.error('Failed to persist refreshed session:', err);
+      res.status(503).json({ error: 'Unable to refresh your session. Please try again.' });
+      return;
+    }
+    setSessionCookie(res, req, token);
+    res.json({ user: sanitizeUser(user), token, expiresAt: session?.expiresAt || now + 14 * 86400_000 });
+  });
+
+  app.post('/api/auth/demo-login', async (req, res) => {
+    if (!allowDemoLogin) {
+      res.status(403).json({
+        error: 'Explorer test accounts are disabled in production unless explicitly authorized.',
+      });
+      return;
+    }
     const { account } = req.body || {};
     const targetId = account === 'rohan' ? 'user-rohan' : 'user-soniya';
     const user = db.users.find((u) => u.id === targetId);
@@ -928,20 +1518,22 @@ async function startServer() {
       res.status(404).json({ error: 'Explorer test account not found.' });
       return;
     }
-    const now = Date.now();
-    const token = crypto.randomBytes(32).toString('hex');
-    db.sessions.push({ token, userId: user.id, createdAt: now, expiresAt: now + 14 * 86400_000 });
-    user.lastSeenAt = now;
-    persistDb();
-    setSessionCookie(res, req, token);
-    res.json({ user: sanitizeUser(user), token });
+    // Demo accounts are clearly flagged and NEVER bypass third-party age verification
+    user.isDemo = true;
+    await issueUserSession(user, res, req);
   });
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', async (req, res) => {
     const token = extractToken(req);
     if (token) {
       db.sessions = db.sessions.filter((s) => s.token !== token);
-      persistDb();
+      try {
+        await persistDb();
+      } catch (err) {
+        console.error('Failed to persist logout:', err);
+        res.status(503).json({ error: 'Unable to complete logout. Please try again.' });
+        return;
+      }
     }
     clearSessionCookie(res, req);
     res.json({ ok: true });
@@ -951,9 +1543,196 @@ async function startServer() {
     res.json({ user: sanitizeUser(req.user!), token: req.sessionToken });
   });
 
-  // Profile & Settings
-  app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
+  // 18+ Third-Party Age Verification Endpoints (Never trusts client verification flags)
+  app.get('/api/age-verification/status', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
+    const changed = evaluateVerificationExpiry(user);
+    if (changed) void persistDb().catch(() => {});
+    const cfg = getAgeVerificationProviderConfig();
+    res.json({
+      adultVerified: isTrustedAdultVerified(user),
+      verificationStatus: user.verificationStatus,
+      provider: user.ageVerificationProvider || null,
+      providerVerificationReference: user.providerVerificationReference || null,
+      providerVerificationUrl: user.providerVerificationUrl || null,
+      verifiedAt: user.verifiedAt || null,
+      verificationExpiresAt: user.verificationExpiresAt || null,
+      verificationUpdatedAt: user.verificationUpdatedAt || null,
+      rejectionReason: user.verificationRejectionReason || null,
+      providerConfig: cfg,
+    });
+  });
+
+  app.post('/api/age-verification/session', requireAuth, rateLimit('age-verify-init', 10, 60_000), async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (isTrustedAdultVerified(user)) {
+      res.json({
+        alreadyVerified: true,
+        user: sanitizeUser(user),
+        verificationStatus: user.verificationStatus,
+      });
+      return;
+    }
+
+    const { preferredProvider, redirectUrl } = req.body || {};
+    const validProvider =
+      preferredProvider === 'persona' || preferredProvider === 'veriff' || preferredProvider === 'sumsub'
+        ? (preferredProvider as AgeVerificationProviderId)
+        : undefined;
+
+    const appBaseUrl =
+      (process.env.APP_URL || '').trim().replace(/\/+$/, '') ||
+      `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`;
+    const safeRedirect =
+      typeof redirectUrl === 'string' && (redirectUrl.startsWith('https://') || redirectUrl.startsWith('pookiematch://'))
+        ? redirectUrl
+        : `${appBaseUrl}/?verification=returned`;
+
+    try {
+      const session = await createProviderVerificationSession(user, {
+        preferredProvider: validProvider,
+        redirectUrl: safeRedirect,
+      });
+      const now = Date.now();
+      user.verificationStatus = 'PENDING';
+      user.adultVerified = false;
+      user.ageVerificationProvider = session.provider;
+      user.providerVerificationReference = session.referenceId;
+      user.providerVerificationUrl = session.verificationUrl;
+      user.verificationRejectionReason = null;
+      user.verificationUpdatedAt = now;
+      await persistDb();
+
+      res.status(201).json({
+        ok: true,
+        provider: session.provider,
+        referenceId: session.referenceId,
+        verificationUrl: session.verificationUrl,
+        expiresAt: session.expiresAt,
+        verificationStatus: user.verificationStatus,
+        user: sanitizeUser(user),
+      });
+    } catch (err) {
+      if (err instanceof ProviderConfigError) {
+        res.status(503).json({
+          error: err.message,
+          code: 'AGE_PROVIDER_NOT_CONFIGURED',
+          missingConfig: err.missingConfig,
+          providerConfig: getAgeVerificationProviderConfig(),
+        });
+        return;
+      }
+      console.error('Age verification session initiation error:', err instanceof Error ? err.message : 'unknown');
+      res.status(502).json({
+        error: 'Unable to initiate 18+ verification with the provider right now. Please try again.',
+      });
+    }
+  });
+
+  app.post('/api/age-verification/refresh', requireAuth, rateLimit('age-verify-refresh', 20, 60_000), async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const expChanged = evaluateVerificationExpiry(user);
+    if (expChanged) await persistDb().catch(() => {});
+
+    if (
+      (user.verificationStatus === 'PENDING' || user.verificationStatus === 'REVIEW_REQUIRED') &&
+      user.ageVerificationProvider &&
+      user.providerVerificationReference
+    ) {
+      try {
+        const latest = await refreshProviderVerificationStatus(user);
+        if (latest) {
+          db.ageVerificationEvents = db.ageVerificationEvents || [];
+          applyVerificationDecision(db.users, db.ageVerificationEvents, {
+            eventKey: latest.eventKey,
+            provider: latest.provider,
+            referenceId: latest.referenceId,
+            userId: user.id,
+            status: latest.status,
+            computedAge: latest.computedAge ?? null,
+            rejectionReason: latest.rejectionReason ?? null,
+          });
+          await persistDb();
+        }
+      } catch (err) {
+        console.error('Provider verification status refresh failed:', err instanceof Error ? err.message : 'unknown');
+      }
+    }
+
+    res.json({
+      adultVerified: isTrustedAdultVerified(user),
+      verificationStatus: user.verificationStatus,
+      provider: user.ageVerificationProvider || null,
+      providerVerificationReference: user.providerVerificationReference || null,
+      providerVerificationUrl: user.providerVerificationUrl || null,
+      verifiedAt: user.verifiedAt || null,
+      verificationExpiresAt: user.verificationExpiresAt || null,
+      rejectionReason: user.verificationRejectionReason || null,
+      providerConfig: getAgeVerificationProviderConfig(),
+      user: sanitizeUser(user),
+    });
+  });
+
+  app.post('/api/age-verification/retry', requireAuth, rateLimit('age-verify-retry', 10, 60_000), async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (isTrustedAdultVerified(user)) {
+      res.json({ ok: true, user: sanitizeUser(user) });
+      return;
+    }
+    const now = Date.now();
+    user.adultVerified = false;
+    user.verificationStatus = 'NOT_STARTED';
+    user.providerVerificationReference = null;
+    user.providerVerificationUrl = null;
+    user.verificationRejectionReason = null;
+    user.verificationUpdatedAt = now;
+    await persistDb();
+    res.json({ ok: true, user: sanitizeUser(user) });
+  });
+
+  app.post('/api/age-verification/webhook/:provider', rateLimit('age-verify-webhook', 60, 60_000), async (req: RawBodyRequest, res) => {
+    const providerRaw = String(req.params.provider || '').toLowerCase();
+    if (providerRaw !== 'persona' && providerRaw !== 'veriff' && providerRaw !== 'sumsub') {
+      res.status(400).json({ error: 'Unsupported verification provider.' });
+      return;
+    }
+    const provider = providerRaw as AgeVerificationProviderId;
+    const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+    const sigCheck = verifyProviderWebhookSignature(provider, req.headers, rawBody);
+    if (!sigCheck.ok) {
+      res.status(401).json({ error: sigCheck.error || 'Invalid webhook signature.' });
+      return;
+    }
+
+    const decision = parseProviderWebhookPayload(provider, req.body);
+    if (!decision) {
+      res.status(400).json({ error: 'Unrecognized verification webhook payload.' });
+      return;
+    }
+
+    db.ageVerificationEvents = db.ageVerificationEvents || [];
+    const outcome = applyVerificationDecision(db.users, db.ageVerificationEvents, decision);
+    if (outcome.replayed) {
+      res.status(200).json({ ok: true, duplicate: true });
+      return;
+    }
+    if (!outcome.applied || !outcome.user) {
+      res.status(404).json({ error: outcome.reason || 'Verification target user not found.' });
+      return;
+    }
+
+    await persistDb();
+    sendToUser(outcome.user.id, 'age_verification:updated', {
+      adultVerified: outcome.user.adultVerified,
+      verificationStatus: outcome.user.verificationStatus,
+    });
+    res.status(200).json({ ok: true, status: outcome.user.verificationStatus });
+  });
+
+  // Profile & Settings
+  app.patch('/api/profile', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const previousUser = JSON.parse(JSON.stringify(user)) as typeof user;
     const {
       name,
       bio,
@@ -966,6 +1745,20 @@ async function startServer() {
       notificationPrefs,
       locationPrivacy,
     } = req.body || {};
+    // Reject any attempt to self-assert adultVerified or verification status from the client
+    if (
+      req.body &&
+      ('adultVerified' in req.body ||
+        'verificationStatus' in req.body ||
+        'ageVerificationProvider' in req.body ||
+        'providerVerificationReference' in req.body ||
+        'verifiedAt' in req.body)
+    ) {
+      res.status(403).json({
+        error: 'Age verification status is strictly managed by server-verified provider callbacks.',
+      });
+      return;
+    }
 
     if (typeof name === 'string' && name.trim().length >= 2) user.name = name.trim().slice(0, 40);
     if (typeof bio === 'string') user.bio = bio.trim().slice(0, 320);
@@ -1019,6 +1812,7 @@ async function startServer() {
         ...user.locationPrivacy,
         sharingEnabled: Boolean(locationPrivacy.sharingEnabled ?? user.locationPrivacy.sharingEnabled),
         ghostMode: Boolean(locationPrivacy.ghostMode ?? user.locationPrivacy.ghostMode),
+        footstepsEnabled: Boolean(locationPrivacy.footstepsEnabled ?? user.locationPrivacy.footstepsEnabled),
         shareMode: locationPrivacy.shareMode === 'selected_friends' ? 'selected_friends' : 'all_friends',
         allowedFriendIds: Array.isArray(locationPrivacy.allowedFriendIds)
           ? locationPrivacy.allowedFriendIds
@@ -1054,8 +1848,8 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Unlimited Cursor-Based Discover Queue
-  app.get('/api/discover', requireAuth, (req: AuthedRequest, res) => {
+  // Unlimited Cursor-Based Discover Queue (Strict 18+ Verified Only)
+  app.get('/api/discover', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const limit = Math.min(Math.max(Number(req.query.limit) || 12, 1), 30);
     const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : '';
@@ -1063,13 +1857,12 @@ async function startServer() {
     const swipedIds = new Set(db.swipes.filter((s) => s.fromUserId === user.id).map((s) => s.toUserId));
     const blockedSet = new Set(user.blockedUserIds);
 
-    // Combine eligible real 18+ users (not self, not blocked, not already swiped) + 54 clearly labeled synthetic demo profiles
+    // Combine eligible real verified 18+ users + clearly labeled synthetic demo profiles
     const realCandidates: DiscoverProfile[] = db.users
       .filter(
         (u) =>
           u.id !== user.id &&
-          u.adultVerified &&
-          u.age >= 18 &&
+          isTrustedAdultVerified(u) &&
           !blockedSet.has(u.id) &&
           !u.blockedUserIds.includes(user.id) &&
           !swipedIds.has(u.id)
@@ -1083,8 +1876,8 @@ async function startServer() {
         photos: u.photos,
         city: u.city,
         distanceKm: 3,
-        verificationStatus: 'verified',
-        isDemo: false,
+        verificationStatus: 'VERIFIED',
+        isDemo: Boolean(u.isDemo),
         compatibilityHint: 88,
         compatibilityTraits: u.interests.slice(0, 2),
         avatarConfig: u.avatarConfig,
@@ -1115,7 +1908,7 @@ async function startServer() {
   });
 
   // Swipes & Mutual Matching
-  app.post('/api/swipes', requireAuth, rateLimit('swipe', 180, 60_000), (req: AuthedRequest, res) => {
+  app.post('/api/swipes', requireAuth, requireAdultVerified, rateLimit('swipe', 180, 60_000), (req: AuthedRequest, res) => {
     const user = req.user!;
     const { targetUserId, action } = req.body || {};
     if (!targetUserId || (action !== 'like' && action !== 'superlike' && action !== 'pass')) {
@@ -1125,6 +1918,13 @@ async function startServer() {
     if (targetUserId === user.id) {
       res.status(400).json({ error: 'Cannot swipe on your own profile.' });
       return;
+    }
+    if (!String(targetUserId).startsWith('demo-')) {
+      const targetReal = db.users.find((u) => u.id === targetUserId);
+      if (targetReal && !isTrustedAdultVerified(targetReal)) {
+        res.status(403).json({ error: 'Target account has not completed 18+ age verification.' });
+        return;
+      }
     }
 
     const existing = db.swipes.find((s) => s.fromUserId === user.id && s.toUserId === targetUserId);
@@ -1187,7 +1987,7 @@ async function startServer() {
     res.json({ swipe, matched, match: matchRecord });
   });
 
-  app.get('/api/swipes/history', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/swipes/history', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const mySwipes = db.swipes
       .filter((s) => s.fromUserId === user.id)
@@ -1207,7 +2007,7 @@ async function startServer() {
   });
 
   // Matches & Safety (Unmatch, Block, Report)
-  app.get('/api/matches', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/matches', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const blocked = new Set(user.blockedUserIds);
     const list = db.matches
@@ -1251,7 +2051,7 @@ async function startServer() {
     res.json({ matches: list });
   });
 
-  app.post('/api/matches/:matchId/unmatch', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/matches/:matchId/unmatch', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { matchId } = req.params;
     const match = db.matches.find((m) => m.id === matchId && m.userIds.includes(user.id));
@@ -1266,7 +2066,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/safety/block', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/safety/block', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { targetUserId } = req.body || {};
     if (!targetUserId || targetUserId === user.id) {
@@ -1281,7 +2081,7 @@ async function startServer() {
     res.json({ ok: true, blockedUserIds: user.blockedUserIds });
   });
 
-  app.post('/api/safety/unblock', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/safety/unblock', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { targetUserId } = req.body || {};
     user.blockedUserIds = user.blockedUserIds.filter((id) => id !== targetUserId);
@@ -1289,7 +2089,7 @@ async function startServer() {
     res.json({ ok: true, blockedUserIds: user.blockedUserIds });
   });
 
-  app.post('/api/safety/report', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/safety/report', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { targetUserId, reason } = req.body || {};
     if (!targetUserId || !reason) {
@@ -1308,7 +2108,7 @@ async function startServer() {
   });
 
   // Two-Device Live Compatibility Sync
-  app.get('/api/sync/active', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/sync/active', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const sessions = db.syncSessions
       .filter(
@@ -1322,7 +2122,7 @@ async function startServer() {
     res.json({ sessions });
   });
 
-  app.get('/api/sync/:sessionId', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/sync/:sessionId', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const session = db.syncSessions.find((s) => s.id === req.params.sessionId);
     if (!session || (session.challengerId !== user.id && session.targetId !== user.id)) {
@@ -1349,7 +2149,7 @@ async function startServer() {
     return { ...session, answers: redacted };
   }
 
-  app.post('/api/sync/challenge', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/sync/challenge', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { targetUserId, thresholdPercent } = req.body || {};
     if (!targetUserId || targetUserId === user.id) {
@@ -1361,6 +2161,10 @@ async function startServer() {
     const demoTarget = DEMO_PROFILES.find((d) => d.id === targetUserId);
     if (!realTarget && !demoTarget) {
       res.status(404).json({ error: 'Target explorer not found.' });
+      return;
+    }
+    if (realTarget && !isTrustedAdultVerified(realTarget)) {
+      res.status(403).json({ error: 'Target explorer has not completed 18+ age verification.' });
       return;
     }
 
@@ -1409,7 +2213,7 @@ async function startServer() {
     res.status(201).json({ session: redactSyncAnswersForUser(session, user.id) });
   });
 
-  app.post('/api/sync/:sessionId/respond', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/sync/:sessionId/respond', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { accept } = req.body || {};
     const session = db.syncSessions.find((s) => s.id === req.params.sessionId);
@@ -1447,7 +2251,7 @@ async function startServer() {
     res.json({ session: redactSyncAnswersForUser(session, user.id) });
   });
 
-  app.post('/api/sync/:sessionId/answer', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/sync/:sessionId/answer', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { questionId, optionIndex } = req.body || {};
     const session = db.syncSessions.find((s) => s.id === req.params.sessionId);
@@ -1602,6 +2406,8 @@ async function startServer() {
   function canPartnersCommunicate(userA: string, userB: string): boolean {
     const uA = db.users.find((u) => u.id === userA);
     const uB = db.users.find((u) => u.id === userB);
+    if (!isTrustedAdultVerified(uA)) return false;
+    if (uB && !isTrustedAdultVerified(uB)) return false;
     if (uA?.blockedUserIds.includes(userB) || uB?.blockedUserIds.includes(userA)) return false;
     const hasMatch = db.matches.some((m) => m.userIds.includes(userA) && m.userIds.includes(userB));
     if (hasMatch) return true;
@@ -1689,13 +2495,13 @@ async function startServer() {
     }, 450);
   }
 
-  function saveAndDispatchMessage(
+  async function saveAndDispatchMessage(
     sender: StoredUser,
     otherId: string,
     threadId: string,
     match: MatchRecord | undefined,
     body: { text?: unknown; imageDataUrl?: unknown; voiceDataUrl?: unknown; voiceDurationSec?: unknown }
-  ): { error?: string; status?: number; message?: ChatMessage } {
+  ): Promise<{ error?: string; status?: number; message?: ChatMessage }> {
     const cleanText = typeof body.text === 'string' ? body.text.trim().slice(0, 2000) : '';
     const imageDataUrl =
       typeof body.imageDataUrl === 'string' && body.imageDataUrl.startsWith('data:image/')
@@ -1724,9 +2530,18 @@ async function startServer() {
       readBy: [sender.id],
     };
 
+    const previousLastMessageAt = match?.lastMessageAt;
     db.messages.push(msg);
     if (match) match.lastMessageAt = msg.createdAt;
-    persistDb();
+    try {
+      await persistDb();
+    } catch (err) {
+      const index = db.messages.findIndex((item) => item.id === msg.id);
+      if (index >= 0) db.messages.splice(index, 1);
+      if (match && previousLastMessageAt !== undefined) match.lastMessageAt = previousLastMessageAt;
+      console.error('Message PostgreSQL save failed:', err);
+      return { status: 503, error: 'Message could not be saved. Please try again.' };
+    }
 
     broadcastToUsers([otherId, sender.id], 'chat:message', {
       message: msg,
@@ -1737,7 +2552,7 @@ async function startServer() {
   }
 
   // Chat Messaging (Match conversations + Live Sync partner threads)
-  app.get('/api/messages/partner/:partnerUserId', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/messages/partner/:partnerUserId', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { partnerUserId } = req.params;
     if (!canPartnersCommunicate(user.id, partnerUserId)) {
@@ -1771,7 +2586,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/messages/partner/:partnerUserId', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/messages/partner/:partnerUserId', requireAuth, requireAdultVerified, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { partnerUserId } = req.params;
     if (!canPartnersCommunicate(user.id, partnerUserId)) {
@@ -1780,7 +2595,7 @@ async function startServer() {
     }
     const match = db.matches.find((m) => m.userIds.includes(user.id) && m.userIds.includes(partnerUserId));
     const threadId = match ? match.id : syncThreadId(user.id, partnerUserId);
-    const result = saveAndDispatchMessage(user, partnerUserId, threadId, match, req.body || {});
+    const result = await saveAndDispatchMessage(user, partnerUserId, threadId, match, req.body || {});
     if (result.error) {
       res.status(result.status || 400).json({ error: result.error });
       return;
@@ -1788,7 +2603,7 @@ async function startServer() {
     res.status(201).json({ message: result.message, threadId, matchId: match?.id || null });
   });
 
-  app.post('/api/messages/:matchId/read', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/messages/:matchId/read', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { matchId } = req.params;
     const match = db.matches.find((m) => m.id === matchId && m.userIds.includes(user.id));
@@ -1819,7 +2634,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/messages/:matchId', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/messages/:matchId', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const match = db.matches.find((m) => m.id === req.params.matchId && m.userIds.includes(user.id));
     if (!match) {
@@ -1842,7 +2657,7 @@ async function startServer() {
     res.json({ messages: msgs });
   });
 
-  app.post('/api/messages/:matchId', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/messages/:matchId', requireAuth, requireAdultVerified, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const match = db.matches.find((m) => m.id === req.params.matchId && m.userIds.includes(user.id));
     if (!match) {
@@ -1850,7 +2665,7 @@ async function startServer() {
       return;
     }
     const otherId = match.userIds[0] === user.id ? match.userIds[1] : match.userIds[0];
-    const result = saveAndDispatchMessage(user, otherId, match.id, match, req.body || {});
+    const result = await saveAndDispatchMessage(user, otherId, match.id, match, req.body || {});
     if (result.error) {
       res.status(result.status || 400).json({ error: result.error });
       return;
@@ -1859,7 +2674,7 @@ async function startServer() {
   });
 
   // Arcade Rewards & Leaderboard
-  app.post('/api/arcade/reward', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/arcade/reward', requireAuth, requireAdultVerified, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { gameId, won, points } = req.body || {};
     const validGames: ArcadeGameId[] = ['glass_slipper', 'compat_sync', 'sketch_mode', 'escape_room', 'truth_dare'];
@@ -1867,6 +2682,9 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid arcade game ID.' });
       return;
     }
+    const previousPoints = user.points;
+    const previousBadges = [...user.badges];
+    const previousStats = db.arcadeStats[user.id] ? { ...db.arcadeStats[user.id] } : undefined;
     const awarded = Math.min(Math.max(Number(points) || 25, 5), 150);
     user.points += awarded;
     const stats = db.arcadeStats[user.id] || { gamesPlayed: 0, wins: 0, lastPlayedAt: 0 };
@@ -1878,11 +2696,21 @@ async function startServer() {
     if (stats.wins >= 3 && !user.badges.includes('Arcade Champion')) {
       user.badges.push('Arcade Champion');
     }
-    persistDb();
+    try {
+      await persistDb();
+    } catch (err) {
+      user.points = previousPoints;
+      user.badges.splice(0, user.badges.length, ...previousBadges);
+      if (previousStats) db.arcadeStats[user.id] = previousStats;
+      else delete db.arcadeStats[user.id];
+      console.error('Arcade reward PostgreSQL save failed:', err);
+      res.status(503).json({ error: 'Reward could not be saved. Please try again.' });
+      return;
+    }
     res.json({ points: user.points, awarded, stats, badges: user.badges });
   });
 
-  app.get('/api/arcade/leaderboard', requireAuth, (_req, res) => {
+  app.get('/api/arcade/leaderboard', requireAuth, requireAdultVerified, (_req, res) => {
     const board = [...db.users]
       .sort((a, b) => b.points - a.points)
       .slice(0, 20)
@@ -1962,7 +2790,7 @@ async function startServer() {
             if (firstKey) tileMemCache.delete(firstKey);
           }
           tileMemCache.set(cacheKey, { buf, contentType, ts: Date.now() });
-          fs.promises.writeFile(diskPath, buf).catch(() => {});
+          fs.promises.writeFile(diskPath, buf).catch(() => { });
           res.setHeader('Content-Type', contentType);
           res.setHeader('Cache-Control', 'public, max-age=86400');
           res.send(buf);
@@ -1977,7 +2805,7 @@ async function startServer() {
   });
 
   // Geocode City / Neighborhood Search
-  app.get('/api/map/geocode', requireAuth, async (req, res) => {
+  app.get('/api/map/geocode', requireAuth, requireAdultVerified, async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!q) {
       res.json({ results: CITY_DIRECTORY.slice(0, 6) });
@@ -2014,8 +2842,142 @@ async function startServer() {
     res.json({ results: localMatches });
   });
 
+  // Real Weather & Geographic Context (City / Region / Country + Open-Meteo Temperature)
+  const mapContextCache = new Map<string, { ts: number; data: Record<string, unknown> }>();
+  app.get('/api/map/context', requireAuth, requireAdultVerified, async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      res.status(400).json({ error: 'Valid lat and lng query parameters required.' });
+      return;
+    }
+    const key = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+    const cached = mapContextCache.get(key);
+    if (cached && Date.now() - cached.ts < 10 * 60_000) {
+      res.json(cached.data);
+      return;
+    }
+
+    let city = '';
+    let region = '';
+    let country = '';
+    let tempC: number | null = null;
+    let weatherCode: number | null = null;
+    let isDay = true;
+
+    try {
+      const revUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=10`;
+      const wxUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,weather_code,is_day`;
+      const [revRes, wxRes] = await Promise.allSettled([
+        fetch(revUrl, { headers: { 'User-Agent': 'PookieMatch/2.0 (SocialMap)' } }),
+        fetch(wxUrl),
+      ]);
+      if (revRes.status === 'fulfilled' && revRes.value.ok) {
+        const j = (await revRes.value.json()) as {
+          name?: string;
+          address?: { city?: string; town?: string; village?: string; county?: string; state_district?: string; state?: string; country?: string };
+        };
+        const a = j.address || {};
+        city = a.city || a.town || a.village || a.county || j.name || '';
+        region = a.state_district || a.state || '';
+        country = a.country || '';
+      }
+      if (wxRes.status === 'fulfilled' && wxRes.value.ok) {
+        const w = (await wxRes.value.json()) as {
+          current?: { temperature_2m?: number; weather_code?: number; is_day?: number };
+        };
+        if (typeof w.current?.temperature_2m === 'number') tempC = Math.round(w.current.temperature_2m);
+        if (typeof w.current?.weather_code === 'number') weatherCode = w.current.weather_code;
+        if (typeof w.current?.is_day === 'number') isDay = w.current.is_day === 1;
+      }
+    } catch {
+      // keep safe partial response
+    }
+
+    if (!city) {
+      const fallbackArea = await fetchReverseAreaName(lat, lng).catch(() => null);
+      if (fallbackArea) city = fallbackArea;
+    }
+
+    const data = { city: city || 'Nearby', region, country, tempC, weatherCode, isDay };
+    mapContextCache.set(key, { ts: Date.now(), data });
+    res.json(data);
+  });
+
+  // Authorized Location Footsteps & Real Top Visited Places (Zero fabricated history)
+  app.get('/api/map/footsteps', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const range = String(req.query.range || 'all');
+    const now = Date.now();
+    const minTs = range === 'today' ? now - 86400_000 : range === 'week' ? now - 7 * 86400_000 : 0;
+    const steps = db.mapFootsteps
+      .filter((s) => s.userId === user.id && s.createdAt >= minTs)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 250);
+    const uniqueCells = new Set(steps.map((s) => `${s.lat.toFixed(2)},${s.lng.toFixed(2)}`)).size;
+    res.json({
+      footstepsEnabled: Boolean(user.locationPrivacy.footstepsEnabled),
+      footsteps: steps,
+      exploredPercent: steps.length ? Number(Math.min(100, uniqueCells * 0.4).toFixed(1)) : 0,
+    });
+  });
+
+  app.delete('/api/map/footsteps', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    db.mapFootsteps = db.mapFootsteps.filter((s) => s.userId !== user.id);
+    persistDb();
+    res.json({ ok: true, footsteps: [] });
+  });
+
+  app.get('/api/map/visits', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const visits = db.mapVisits
+      .filter((v) => v.userId === user.id)
+      .sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
+      .slice(0, 30);
+    res.json({ visits });
+  });
+
+  app.post('/api/map/visits', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { venueId, venueName, category, lat, lng } = req.body || {};
+    const nLat = Number(lat);
+    const nLng = Number(lng);
+    if (!venueId || !venueName || !Number.isFinite(nLat) || !Number.isFinite(nLng)) {
+      res.status(400).json({ error: 'Valid venue and coordinates required.' });
+      return;
+    }
+    const existing = db.mapVisits.find((v) => v.userId === user.id && v.venueId === String(venueId));
+    const now = Date.now();
+    if (existing) {
+      existing.visitCount += 1;
+      existing.lastVisitedAt = now;
+    } else {
+      db.mapVisits.unshift({
+        id: `vis-${crypto.randomUUID().slice(0, 8)}`,
+        userId: user.id,
+        venueId: String(venueId),
+        venueName: String(venueName).slice(0, 80),
+        category: typeof category === 'string' ? category : undefined,
+        lat: nLat,
+        lng: nLng,
+        visitCount: 1,
+        lastVisitedAt: now,
+      });
+    }
+    persistDb();
+    res.status(201).json({ ok: true, visits: db.mapVisits.filter((v) => v.userId === user.id) });
+  });
+
+  app.delete('/api/map/visits', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    db.mapVisits = db.mapVisits.filter((v) => v.userId !== user.id);
+    persistDb();
+    res.json({ ok: true, visits: [] });
+  });
+
   // Real Nearby Cafes, Malls, Restaurants & Parks
-  app.get('/api/map/venues', requireAuth, async (req, res) => {
+  app.get('/api/map/venues', requireAuth, requireAdultVerified, async (req, res) => {
     const rawLat = Number(req.query.lat);
     const rawLng = Number(req.query.lng);
     const lat = Number.isFinite(rawLat) ? rawLat : 19.076;
@@ -2033,9 +2995,9 @@ async function startServer() {
   });
 
   // Privacy-First Live Location Sharing
-  app.post('/api/map/location', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/map/location', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
-    const { lat, lng, consentGranted, shareMode, allowedFriendIds, expiresInMinutes } = req.body || {};
+    const { lat, lng, consentGranted, shareMode, allowedFriendIds, expiresInMinutes, footstepsEnabled } = req.body || {};
     if (consentGranted !== true) {
       res.status(403).json({ error: 'Explicit location-sharing consent is required.' });
       return;
@@ -2054,11 +3016,25 @@ async function startServer() {
       ghostMode: false,
       shareMode: shareMode === 'selected_friends' ? 'selected_friends' : user.locationPrivacy.shareMode,
       allowedFriendIds: Array.isArray(allowedFriendIds) ? allowedFriendIds : user.locationPrivacy.allowedFriendIds,
+      footstepsEnabled: typeof footstepsEnabled === 'boolean' ? footstepsEnabled : user.locationPrivacy.footstepsEnabled,
       lastLat: nLat,
       lastLng: nLng,
       lastUpdatedAt: now,
       expiresAt: Number.isFinite(expMin) && expMin > 0 ? now + expMin * 60_000 : null,
     };
+    if (user.locationPrivacy.footstepsEnabled) {
+      const lastStep = db.mapFootsteps.find((s) => s.userId === user.id);
+      if (!lastStep || haversineKm(lastStep.lat, lastStep.lng, nLat, nLng) >= 0.05) {
+        db.mapFootsteps.unshift({
+          id: `step-${crypto.randomUUID().slice(0, 8)}`,
+          userId: user.id,
+          lat: nLat,
+          lng: nLng,
+          city: user.city,
+          createdAt: now,
+        });
+      }
+    }
     persistDb();
 
     // Broadcast ONLY to authorized mutual friends
@@ -2080,7 +3056,7 @@ async function startServer() {
     res.json({ locationPrivacy: user.locationPrivacy });
   });
 
-  app.post('/api/map/location/stop', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/map/location/stop', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     user.locationPrivacy.sharingEnabled = false;
     user.locationPrivacy.ghostMode = true;
@@ -2094,7 +3070,7 @@ async function startServer() {
     res.json({ locationPrivacy: user.locationPrivacy });
   });
 
-  app.get('/api/map/friends', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/map/friends', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const mutualIds = getMutualFriendIds(user.id);
     const friends: FriendMapPresence[] = [];
@@ -2120,17 +3096,408 @@ async function startServer() {
     res.json({ friends });
   });
 
+  // Snapchat-Inspired Social Map: Memories, Vibe Drops, Item Closet, Reactions & Replies
+  const ITEM_CLOSET_ITEMS = [
+    { id: 'closet-sandals', name: 'Sandals', emoji: '🩴', isVip: false, price: 0, points: 35, category: 'Free' },
+    { id: 'closet-watch', name: 'Watch', emoji: '⌚', isVip: false, price: 0, points: 45, category: 'Free' },
+    { id: 'closet-purse', name: 'Purse', emoji: '👜', isVip: false, price: 0, points: 50, category: 'Free' },
+    { id: 'closet-golden-cap', name: 'Golden Cap', emoji: '🧢', isVip: true, price: 150, points: 120, category: 'VIP' },
+    { id: 'closet-golden-boot', name: 'Golden Boot', emoji: '🥾', isVip: true, price: 200, points: 150, category: 'VIP' },
+    { id: 'closet-luxury-watch', name: 'Luxury Gold Watch', emoji: '🕰️', isVip: true, price: 300, points: 220, category: 'VIP' },
+  ];
+
+  function canViewerSeeMapEntry(
+    entry: { ownerId: string; visibility: MapVisibility; targetUserId?: string; expiresAt?: number | null },
+    viewer: StoredUser,
+    filter: MapVisibility,
+    partnerId?: string
+  ): boolean {
+    if (entry.expiresAt && Date.now() > entry.expiresAt) return false;
+    const owner = db.users.find((u) => u.id === entry.ownerId);
+    if (owner && (owner.blockedUserIds.includes(viewer.id) || viewer.blockedUserIds.includes(owner.id))) {
+      return false;
+    }
+    const mutualIds = getMutualFriendIds(viewer.id);
+    const isMine = entry.ownerId === viewer.id;
+    const isAuthorizedPeer = isMine || mutualIds.includes(entry.ownerId);
+    if (!isAuthorizedPeer) return false;
+
+    if (entry.visibility === 'mine' && !isMine) return false;
+    if (entry.visibility === 'us_two') {
+      const allowedUsTwo = isMine || entry.targetUserId === viewer.id || mutualIds.includes(entry.ownerId);
+      if (!allowedUsTwo) return false;
+    }
+
+    if (filter === 'mine') return isMine;
+    if (filter === 'us_two') {
+      if (partnerId) {
+        return (entry.ownerId === viewer.id && entry.targetUserId === partnerId) || entry.ownerId === partnerId;
+      }
+      return entry.visibility === 'us_two' || (!isMine && mutualIds.includes(entry.ownerId));
+    }
+    if (filter === 'matches') {
+      return mutualIds.includes(entry.ownerId) || isMine;
+    }
+    return true;
+  }
+
+  function mapAuthorizedRecipients(entry: { ownerId: string; visibility: MapVisibility; targetUserId?: string }): string[] {
+    if (entry.visibility === 'mine') return [entry.ownerId];
+    if (entry.visibility === 'us_two' && entry.targetUserId) return [entry.ownerId, entry.targetUserId];
+    return [entry.ownerId, ...getMutualFriendIds(entry.ownerId)];
+  }
+
+  app.get('/api/map/closet', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const unlockedIds = new Set(user.treasureInventory.map((t) => t.catalogId));
+    res.json({
+      items: ITEM_CLOSET_ITEMS.map((item) => ({
+        ...item,
+        unlocked: !item.isVip || unlockedIds.has(item.id),
+      })),
+      points: user.points,
+    });
+  });
+
+  app.post('/api/map/closet/unlock', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { itemId } = req.body || {};
+    const item = ITEM_CLOSET_ITEMS.find((i) => i.id === itemId);
+    if (!item) {
+      res.status(404).json({ error: 'Closet item not found.' });
+      return;
+    }
+    const alreadyOwned = !item.isVip || user.treasureInventory.some((t) => t.catalogId === item.id);
+    if (alreadyOwned) {
+      res.json({ ok: true, unlocked: true, points: user.points, item });
+      return;
+    }
+    if (user.points < item.price) {
+      res.status(400).json({ error: `Need ${item.price} pts to unlock ${item.name}.` });
+      return;
+    }
+    user.points -= item.price;
+    user.treasureInventory.unshift({
+      id: `closet-${crypto.randomUUID().slice(0, 8)}`,
+      catalogId: item.id,
+      name: item.name,
+      venueName: 'Item Closet VIP',
+      pointsAwarded: 0,
+      collectedAt: Date.now(),
+    });
+    persistDb();
+    res.json({ ok: true, unlocked: true, points: user.points, treasureInventory: user.treasureInventory, item });
+  });
+
+  app.get('/api/map/memories', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const radiusKm = Math.max(0.5, Math.min(200, Number(req.query.radiusKm) || 25));
+    const filter = (['all', 'us_two', 'matches', 'mine'].includes(String(req.query.filter))
+      ? String(req.query.filter)
+      : 'all') as MapVisibility;
+    const partnerId = typeof req.query.partnerId === 'string' ? req.query.partnerId : undefined;
+
+    const visible = db.mapMemories
+      .filter((m) => canViewerSeeMapEntry(m, user, filter, partnerId))
+      .map((m) => ({
+        ...m,
+        distanceKm: Number.isFinite(lat) && Number.isFinite(lng) ? haversineKm(lat, lng, m.lat, m.lng) : undefined,
+      }))
+      .filter((m) => (m.distanceKm == null ? true : m.distanceKm <= radiusKm))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    res.json({ memories: visible });
+  });
+
+  app.post('/api/map/memories', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const {
+      kind,
+      giftKind,
+      title,
+      text,
+      mediaDataUrl,
+      lat,
+      lng,
+      venueId,
+      venueName,
+      visibility,
+      targetUserId,
+      expiresInMinutes,
+    } = req.body || {};
+
+    const validKinds: MapMemoryKind[] = ['3d_gift', 'note', 'photo', 'voice', 'video'];
+    const safeKind: MapMemoryKind = validKinds.includes(kind) ? kind : 'note';
+    const nLat = Number(lat);
+    const nLng = Number(lng);
+    if (!Number.isFinite(nLat) || !Number.isFinite(nLng) || Math.abs(nLat) > 90 || Math.abs(nLng) > 180) {
+      res.status(400).json({ error: 'Valid geographic coordinates are required.' });
+      return;
+    }
+
+    const safeVis: MapVisibility = ['all', 'us_two', 'matches', 'mine'].includes(visibility) ? visibility : 'matches';
+    const cleanText = typeof text === 'string' ? text.trim().slice(0, 500) : '';
+    const cleanTitle =
+      typeof title === 'string' && title.trim()
+        ? title.trim().slice(0, 80)
+        : safeKind === '3d_gift'
+          ? `3D Gift (${giftKind || 'teddy'})`
+          : safeKind === 'photo'
+            ? 'Photo Memory'
+            : safeKind === 'voice'
+              ? 'Voice Memory'
+              : safeKind === 'video'
+                ? 'Video Memory'
+                : 'Love Note';
+
+    if (!cleanText && !mediaDataUrl && safeKind !== '3d_gift') {
+      res.status(400).json({ error: 'Add a note or media for your memory.' });
+      return;
+    }
+
+    const safeMedia =
+      typeof mediaDataUrl === 'string' &&
+        (mediaDataUrl.startsWith('data:image/') ||
+          mediaDataUrl.startsWith('data:audio/') ||
+          mediaDataUrl.startsWith('data:video/')) &&
+        mediaDataUrl.length <= 6_000_000
+        ? mediaDataUrl
+        : undefined;
+
+    const expMin = Number(expiresInMinutes);
+    const now = Date.now();
+    const record: MapMemoryRecord = {
+      id: `mem-${crypto.randomUUID().slice(0, 8)}`,
+      kind: safeKind,
+      ...(safeKind === '3d_gift' ? { giftKind: ['teddy', 'flowers', 'cat', 'lamp'].includes(giftKind) ? giftKind : 'teddy' } : {}),
+      title: cleanTitle,
+      text: cleanText,
+      ...(safeMedia ? { mediaDataUrl: safeMedia } : {}),
+      lat: nLat,
+      lng: nLng,
+      ...(typeof venueId === 'string' && venueId ? { venueId } : {}),
+      ...(typeof venueName === 'string' && venueName ? { venueName: venueName.slice(0, 80) } : {}),
+      ownerId: user.id,
+      ownerName: user.name,
+      ownerPhoto: user.photos[0] || '',
+      visibility: safeVis,
+      ...(typeof targetUserId === 'string' && targetUserId ? { targetUserId } : {}),
+      reactions: { love: [], warm: [], keep: [] },
+      replies: [],
+      createdAt: now,
+      expiresAt: Number.isFinite(expMin) && expMin > 0 ? now + expMin * 60_000 : null,
+    };
+
+    db.mapMemories.unshift(record);
+    persistDb();
+    broadcastToUsers(mapAuthorizedRecipients(record), 'map:memory_created', { memory: record });
+    res.status(201).json({ memory: record });
+  });
+
+  app.delete('/api/map/memories/:id', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const idx = db.mapMemories.findIndex((m) => m.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Memory not found.' });
+      return;
+    }
+    const record = db.mapMemories[idx];
+    if (record.ownerId !== user.id) {
+      res.status(403).json({ error: 'Only the creator can delete this memory.' });
+      return;
+    }
+    db.mapMemories.splice(idx, 1);
+    persistDb();
+    broadcastToUsers(mapAuthorizedRecipients(record), 'map:memory_deleted', { memoryId: record.id });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/map/memories/:id/react', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { reaction } = req.body || {};
+    const valid: MapReactionType[] = ['love', 'warm', 'keep'];
+    if (!valid.includes(reaction)) {
+      res.status(400).json({ error: 'Invalid reaction type.' });
+      return;
+    }
+    const mem = db.mapMemories.find((m) => m.id === req.params.id);
+    if (!mem || !canViewerSeeMapEntry(mem, user, 'all')) {
+      res.status(404).json({ error: 'Memory not found or inaccessible.' });
+      return;
+    }
+    const list = mem.reactions[reaction as MapReactionType];
+    const pos = list.indexOf(user.id);
+    if (pos >= 0) list.splice(pos, 1);
+    else list.push(user.id);
+    persistDb();
+    broadcastToUsers(mapAuthorizedRecipients(mem), 'map:memory_updated', { memory: mem });
+    res.json({ memory: mem });
+  });
+
+  app.post('/api/map/memories/:id/reply', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const cleanText = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 300) : '';
+    if (!cleanText) {
+      res.status(400).json({ error: 'Reply cannot be empty.' });
+      return;
+    }
+    const mem = db.mapMemories.find((m) => m.id === req.params.id);
+    if (!mem || !canViewerSeeMapEntry(mem, user, 'all')) {
+      res.status(404).json({ error: 'Memory not found or inaccessible.' });
+      return;
+    }
+    mem.replies.push({
+      id: `rep-${crypto.randomUUID().slice(0, 8)}`,
+      userId: user.id,
+      userName: user.name,
+      text: cleanText,
+      createdAt: Date.now(),
+    });
+    persistDb();
+    broadcastToUsers(mapAuthorizedRecipients(mem), 'map:memory_updated', { memory: mem });
+    res.status(201).json({ memory: mem });
+  });
+
+  app.get('/api/map/drops', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const radiusKm = Math.max(0.5, Math.min(200, Number(req.query.radiusKm) || 10));
+    const filter = (['all', 'us_two', 'matches', 'mine'].includes(String(req.query.filter))
+      ? String(req.query.filter)
+      : 'all') as MapVisibility;
+    const partnerId = typeof req.query.partnerId === 'string' ? req.query.partnerId : undefined;
+
+    const visible = db.mapDrops
+      .filter((d) => canViewerSeeMapEntry(d, user, filter, partnerId))
+      .map((d) => ({
+        ...d,
+        distanceKm: Number.isFinite(lat) && Number.isFinite(lng) ? haversineKm(lat, lng, d.lat, d.lng) : undefined,
+      }))
+      .filter((d) => (d.distanceKm == null ? true : d.distanceKm <= radiusKm))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    res.json({ drops: visible });
+  });
+
+  app.post('/api/map/drops', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { catalogId, lat, lng, venueId, venueName, note, visibility, targetUserId, expiresInMinutes, mediaDataUrl } = req.body || {};
+    const closetItem = ITEM_CLOSET_ITEMS.find((i) => i.id === catalogId) || ITEM_CLOSET_ITEMS[1];
+    const nLat = Number(lat);
+    const nLng = Number(lng);
+    if (!Number.isFinite(nLat) || !Number.isFinite(nLng) || Math.abs(nLat) > 90 || Math.abs(nLng) > 180) {
+      res.status(400).json({ error: 'Valid geographic coordinates are required.' });
+      return;
+    }
+    if (closetItem.isVip && !user.treasureInventory.some((t) => t.catalogId === closetItem.id)) {
+      if (user.points < closetItem.price) {
+        res.status(403).json({ error: `Unlock ${closetItem.name} (${closetItem.price} pts) in Item Closet first.` });
+        return;
+      }
+      user.points -= closetItem.price;
+      user.treasureInventory.unshift({
+        id: `closet-${crypto.randomUUID().slice(0, 8)}`,
+        catalogId: closetItem.id,
+        name: closetItem.name,
+        venueName: 'Item Closet VIP',
+        pointsAwarded: 0,
+        collectedAt: Date.now(),
+      });
+    }
+
+    const safeVis: MapVisibility = ['all', 'us_two', 'matches', 'mine'].includes(visibility) ? visibility : 'all';
+    const expMin = Number(expiresInMinutes);
+    const now = Date.now();
+    const drop: MapDropRecord = {
+      id: `drop-${crypto.randomUUID().slice(0, 8)}`,
+      catalogId: closetItem.id,
+      itemName: closetItem.name,
+      emoji: closetItem.emoji,
+      isVip: closetItem.isVip,
+      note: typeof note === 'string' ? note.trim().slice(0, 220) : `Someone hid a ${closetItem.name} here`,
+      ...(typeof mediaDataUrl === 'string' && mediaDataUrl.startsWith('data:image/') ? { mediaDataUrl } : {}),
+      lat: nLat,
+      lng: nLng,
+      ...(typeof venueId === 'string' && venueId ? { venueId } : {}),
+      ...(typeof venueName === 'string' && venueName ? { venueName: venueName.slice(0, 80) } : {}),
+      ownerId: user.id,
+      ownerName: user.name,
+      ownerPhoto: user.photos[0] || '',
+      visibility: safeVis,
+      ...(typeof targetUserId === 'string' && targetUserId ? { targetUserId } : {}),
+      reactions: { love: [], warm: [], keep: [] },
+      replies: [],
+      collectedBy: null,
+      createdAt: now,
+      expiresAt: Number.isFinite(expMin) && expMin > 0 ? now + expMin * 60_000 : now + 60 * 60_000,
+    };
+
+    db.mapDrops.unshift(drop);
+    persistDb();
+    broadcastToUsers(mapAuthorizedRecipients(drop), 'map:drop_created', { drop });
+    res.status(201).json({ drop, points: user.points });
+  });
+
+  app.post('/api/map/drops/:id/react', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const { reaction } = req.body || {};
+    const valid: MapReactionType[] = ['love', 'warm', 'keep'];
+    if (!valid.includes(reaction)) {
+      res.status(400).json({ error: 'Invalid reaction type.' });
+      return;
+    }
+    const drop = db.mapDrops.find((d) => d.id === req.params.id);
+    if (!drop || !canViewerSeeMapEntry(drop, user, 'all')) {
+      res.status(404).json({ error: 'Vibe drop not found.' });
+      return;
+    }
+    const list = drop.reactions[reaction as MapReactionType];
+    const pos = list.indexOf(user.id);
+    if (pos >= 0) list.splice(pos, 1);
+    else list.push(user.id);
+    persistDb();
+    broadcastToUsers(mapAuthorizedRecipients(drop), 'map:drop_updated', { drop });
+    res.json({ drop });
+  });
+
+  app.post('/api/map/drops/:id/reply', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const cleanText = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 300) : '';
+    if (!cleanText) {
+      res.status(400).json({ error: 'Reply cannot be empty.' });
+      return;
+    }
+    const drop = db.mapDrops.find((d) => d.id === req.params.id);
+    if (!drop || !canViewerSeeMapEntry(drop, user, 'all')) {
+      res.status(404).json({ error: 'Vibe drop not found.' });
+      return;
+    }
+    drop.replies.push({
+      id: `rep-${crypto.randomUUID().slice(0, 8)}`,
+      userId: user.id,
+      userName: user.name,
+      text: cleanText,
+      createdAt: Date.now(),
+    });
+    persistDb();
+    broadcastToUsers(mapAuthorizedRecipients(drop), 'map:drop_updated', { drop });
+    res.status(201).json({ drop });
+  });
+
   // 3D Venue Treasure Scene & Multiplayer Objects
   app.get('/api/map/catalog', (_req, res) => {
     res.json({ catalog: COLLECTIBLE_CATALOG });
   });
 
-  app.get('/api/map/venues/:venueId/scene', requireAuth, (req, res) => {
+  app.get('/api/map/venues/:venueId/scene', requireAuth, requireAdultVerified, (req, res) => {
     const objects = seedVenueObjectsIfEmpty(req.params.venueId);
     res.json({ venueId: req.params.venueId, objects });
   });
 
-  app.post('/api/map/venues/:venueId/objects', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/map/venues/:venueId/objects', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { venueId } = req.params;
     const { catalogId, position, rotation, scale, customLabel, customImageUrl } = req.body || {};
@@ -2142,10 +3509,10 @@ async function startServer() {
 
     const pos: [number, number, number] = Array.isArray(position) && position.length === 3
       ? [
-          Math.max(-9, Math.min(9, Number(position[0]) || 0)),
-          Math.max(0, Math.min(4, Number(position[1]) || 0)),
-          Math.max(-9, Math.min(9, Number(position[2]) || 0)),
-        ]
+        Math.max(-9, Math.min(9, Number(position[0]) || 0)),
+        Math.max(0, Math.min(4, Number(position[1]) || 0)),
+        Math.max(-9, Math.min(9, Number(position[2]) || 0)),
+      ]
       : [0, 0, 0];
 
     const rot: [number, number, number] = Array.isArray(rotation) && rotation.length === 3
@@ -2185,7 +3552,7 @@ async function startServer() {
     res.status(201).json({ object: obj });
   });
 
-  app.patch('/api/map/venues/:venueId/objects/:objectId', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/map/venues/:venueId/objects/:objectId', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { venueId, objectId } = req.params;
     const list = seedVenueObjectsIfEmpty(venueId);
@@ -2223,7 +3590,7 @@ async function startServer() {
     res.json({ object: obj });
   });
 
-  app.delete('/api/map/venues/:venueId/objects/:objectId', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/map/venues/:venueId/objects/:objectId', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { venueId, objectId } = req.params;
     const list = seedVenueObjectsIfEmpty(venueId);
@@ -2243,7 +3610,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/map/venues/:venueId/collect/:objectId', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/map/venues/:venueId/collect/:objectId', requireAuth, requireAdultVerified, (req: AuthedRequest, res) => {
     const user = req.user!;
     const { venueId, objectId } = req.params;
     const { venueName, hasArenaKey } = req.body || {};
@@ -2337,6 +3704,17 @@ async function startServer() {
           return;
         }
         if (!authedUser) return;
+        // Block dating/map/call WebSocket actions unless the user is genuinely 18+ verified
+        if (!isTrustedAdultVerified(authedUser)) {
+          ws.send(
+            JSON.stringify({
+              event: 'age_verification:required',
+              payload: { verificationStatus: authedUser.verificationStatus },
+              ts: Date.now(),
+            })
+          );
+          return;
+        }
 
         const event = msg.event || '';
         const payload = msg.payload || {};
@@ -2389,6 +3767,36 @@ async function startServer() {
             const otherId = match.userIds[0] === authedUser.id ? match.userIds[1] : match.userIds[0];
             sendToUser(otherId, 'sketch:stroke', { ...payload, fromUserId: authedUser.id });
           }
+        } else if (event === 'map:location_update') {
+          const nLat = Number(payload.lat);
+          const nLng = Number(payload.lng);
+          if (
+            authedUser.locationPrivacy.sharingEnabled &&
+            !authedUser.locationPrivacy.ghostMode &&
+            Number.isFinite(nLat) &&
+            Number.isFinite(nLng) &&
+            Math.abs(nLat) <= 90 &&
+            Math.abs(nLng) <= 180
+          ) {
+            const now = Date.now();
+            authedUser.locationPrivacy.lastLat = nLat;
+            authedUser.locationPrivacy.lastLng = nLng;
+            authedUser.locationPrivacy.lastUpdatedAt = now;
+            persistDb();
+            for (const fid of getMutualFriendIds(authedUser.id)) {
+              if (canViewerSeeLocation(authedUser, fid)) {
+                sendToUser(fid, 'map:friend_location', {
+                  userId: authedUser.id,
+                  name: authedUser.name,
+                  lat: nLat,
+                  lng: nLng,
+                  activityStatus: authedUser.activityStatus,
+                  avatarConfig: authedUser.avatarConfig,
+                  updatedAt: now,
+                });
+              }
+            }
+          }
         }
       } catch {
         // Ignore malformed socket frames
@@ -2421,32 +3829,100 @@ async function startServer() {
       wsClients.set(userId, set);
     }
     set.add(ws);
-    ws.send(JSON.stringify({ event: 'ws:ready', payload: { userId }, ts: Date.now() }));
-    broadcastToUsers(getMutualFriendIds(userId), 'presence:update', {
-      userId,
-      online: true,
-      lastSeenAt: Date.now(),
-    });
+    const socketUser = db.users.find((u) => u.id === userId);
+    const verified = isTrustedAdultVerified(socketUser);
+    ws.send(JSON.stringify({ event: 'ws:ready', payload: { userId, adultVerified: verified }, ts: Date.now() }));
+    if (verified) {
+      broadcastToUsers(getMutualFriendIds(userId), 'presence:update', {
+        userId,
+        online: true,
+        lastSeenAt: Date.now(),
+      });
+    }
   }
+
+  // JSON 404 for unknown /api routes (before SPA static fallback)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
 
   // Mount Vite middleware in dev or static dist in production
-  if (IS_PROD) {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
-  } else {
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
+  if (mountStaticOrVite) {
+    if (IS_PROD) {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('/{*splat}', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else {
+      const vite = await createViteServer({
+        server: { middlewareMode: true, hmr: false },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    }
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`PookieMatch 2.0 server listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'prod' : 'dev'})`);
-  });
+  return { app, server, wss };
 }
 
-startServer();
+export function setDatabaseForTesting(testDb: DatabaseSchema, persistFn: () => Promise<void>) {
+  db = testDb;
+  customPersistFn = persistFn;
+}
+
+async function bootstrap() {
+  try {
+    if (!process.env.DATABASE_URL?.trim()) {
+      throw new Error('DATABASE_URL is missing.');
+    }
+
+    const activePool = getPgPool();
+    const mig = await runPostgresAgeVerificationMigration(activePool);
+    console.log('Age verification migration check:', {
+      backupId: mig.backupId,
+      ...mig.report,
+    });
+
+    db = await loadDbFromPostgres();
+    console.log('PostgreSQL loaded:', {
+      users: db.users.length,
+      swipes: db.swipes.length,
+      matches: db.matches.length,
+      messages: db.messages.length,
+    });
+
+    const { server, wss } = await createPookieExpressServer();
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`PookieMatch 2.0 server listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'prod' : 'dev'})`);
+    });
+
+    const gracefulShutdown = async (signal: string) => {
+      console.log(`Received ${signal}, flushing database and closing server...`);
+      try {
+        await writeQueue;
+        await saveDbToPostgres();
+      } catch {
+        // ignore final flush error
+      }
+      await pool?.end();
+      wss.close();
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 3000);
+    };
+    process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+    process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+  } catch (error) {
+    console.error('FATAL SERVER STARTUP ERROR:', error);
+    await pool?.end().catch(() => {});
+    process.exit(1);
+  }
+}
+
+const isDirectEntry =
+  Boolean(process.argv[1]) &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isDirectEntry) {
+  void bootstrap();
+}

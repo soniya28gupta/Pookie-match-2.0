@@ -17,11 +17,14 @@ import {
   TextInput,
   View,
   useColorScheme,
+  useWindowDimensions,
 } from 'react-native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
+import * as Linking from 'expo-linking';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ChatThread } from '../src/lib/ChatThread';
 import { resolveMediaUri } from '../src/lib/media';
 import { SafetyActions } from '../src/lib/SafetyActions';
@@ -31,14 +34,14 @@ import { ArcadeScreen } from '../src/lib/ArcadeScreen';
 import { SettingsPanel } from '../src/lib/SettingsPanel';
 import { MapScreen } from '../src/lib/MapScreen';
 import { DiscoverProfileCard } from '../src/lib/DiscoverProfileCard';
+import { AgeVerificationScreen } from '../src/lib/AgeVerificationScreen';
 import { useAuthenticatedSocket } from '../src/lib/useAuthenticatedSocket';
 import { NativeCallOverlay } from '../src/lib/NativeCallOverlay';
 import type { NativeCallStarter } from '../src/lib/NativeCallOverlay';
 import {
-  api,
   API_BASE_URL,
+  api,
   initApiBaseUrl,
-  setApiBaseUrl,
   setToken,
 } from '../src/lib/api';
 import {
@@ -186,18 +189,23 @@ function safeDateLabel(ts?: number | string) {
 }
 
 function HomeScreen() {
+  const insets = useSafeAreaInsets();
   const systemScheme = useColorScheme();
+  const { width: windowWidth } = useWindowDimensions();
+  const compactScreen = windowWidth < 360;
   const [user, setUser] = useState<any>(null);
   const [boot, setBoot] = useState(true);
   const [tab, setTab] = useState<TabName>('Discover');
   const [avatarReturnTab, setAvatarReturnTab] = useState<'Map' | 'Profile'>('Profile');
   const [authTheme, setAuthTheme] = useState<'bright' | 'dark' | 'system'>('system');
   const [soundOn, setSoundOn] = useState(true);
-  const [serverUrlInput, setServerUrlInput] = useState(API_BASE_URL);
-  const [serverSavedMsg, setServerSavedMsg] = useState('');
-  const [serverTesting, setServerTesting] = useState(false);
 
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const cityInputRef = useRef<TextInput>(null);
+  const emailInputRef = useRef<TextInput>(null);
+  const passInputRef = useRef<TextInput>(null);
+  const ageInputRef = useRef<TextInput>(null);
+
+  const [mode, setMode] = useState<'login' | 'register' | 'phone'>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [pass, setPass] = useState('');
@@ -209,6 +217,18 @@ function HomeScreen() {
   const [photoBusy, setPhotoBusy] = useState(false);
   const [adultConfirmed, setAdultConfirmed] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [countryCode, setCountryCode] = useState('+91');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpStatusMsg, setOtpStatusMsg] = useState('');
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [googleClientId, setGoogleClientId] = useState<string>(
+    () => (process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID || '').trim()
+  );
+  const [googleWebBridgeConfigured, setGoogleWebBridgeConfigured] = useState(false);
+  const [demoLoginAllowed, setDemoLoginAllowed] = useState(false);
+  const [showVerificationSuccess, setShowVerificationSuccess] = useState(false);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [profileSaved, setProfileSaved] = useState(false);
@@ -332,6 +352,14 @@ function HomeScreen() {
   }, []);
 
   async function refresh(t: TabName = tab) {
+    const activeUser = userRef.current;
+    if (
+      !activeUser ||
+      !activeUser.adultVerified ||
+      activeUser.verificationStatus !== 'VERIFIED'
+    ) {
+      return;
+    }
     try {
       if (t === 'Discover') {
         await fetchDiscoverBatch(null, false);
@@ -366,12 +394,83 @@ function HomeScreen() {
   useEffect(() => {
     void initSoundPreference().then(setSoundOn);
     void initApiBaseUrl()
-      .then((u) => setServerUrlInput(u))
-      .then(() => api<any>('/api/auth/me'))
-      .then((x: any) => setUser(x?.user ?? null))
+      .then(() => {
+        void api<any>('/api/auth/providers')
+          .then((p) => {
+            if (!googleClientId && p?.googleClientId) {
+              setGoogleClientId(String(p.googleClientId));
+            }
+            setGoogleWebBridgeConfigured(Boolean(p?.googleWebBridgeConfigured));
+            setDemoLoginAllowed(Boolean(p?.demoLoginAllowed));
+          })
+          .catch(() => {});
+        return api<any>('/api/auth/me');
+      })
+      .then((x: any) => {
+        if (x?.user) {
+          setUser(x.user);
+          void api<any>('/api/auth/refresh', { method: 'POST', body: '{}' })
+            .then(async (refreshed) => {
+              if (refreshed?.token) await setToken(refreshed.token);
+              if (refreshed?.user) setUser(refreshed.user);
+            })
+            .catch(() => {});
+        } else {
+          setUser(null);
+        }
+      })
       .catch(() => {})
       .finally(() => setBoot(false));
   }, []);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = setTimeout(() => setResendCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [resendCooldown]);
+
+  useEffect(() => {
+    const handleIncomingUrl = (url: string) => {
+      if (!url) return;
+      const hashIdx = url.indexOf('#');
+      const queryIdx = url.indexOf('?');
+      const rawParams = hashIdx >= 0 ? url.slice(hashIdx + 1) : queryIdx >= 0 ? url.slice(queryIdx + 1) : '';
+      const params = new URLSearchParams(rawParams);
+      const oauthErr = params.get('error');
+      if (oauthErr) {
+        setErr(
+          oauthErr === 'access_denied'
+            ? 'Google Sign-In was cancelled.'
+            : `Google Sign-In failed (${oauthErr}).`
+        );
+        return;
+      }
+      const idToken = params.get('id_token');
+      if (idToken) {
+        void (async () => {
+          const x: any = await act('/api/auth/google', {
+            idToken,
+            adultConfirmed: true,
+            city: city.trim() || 'Mumbai',
+          });
+          if (x?.token) {
+            await setToken(x.token);
+            setUser(x.user);
+            await refresh(tabRef.current);
+          }
+        })();
+      }
+    };
+
+    void Linking.getInitialURL()
+      .then((initialUrl) => {
+        if (initialUrl) handleIncomingUrl(initialUrl);
+      })
+      .catch(() => {});
+
+    const sub = Linking.addEventListener('url', ({ url }) => handleIncomingUrl(url));
+    return () => sub.remove();
+  }, [city]);
 
   useEffect(() => {
     if (user) {
@@ -388,8 +487,10 @@ function HomeScreen() {
   }, [user?.id, user?.photos]);
 
   useEffect(() => {
-    if (user) void refresh(tabRef.current);
-  }, [user?.id]);
+    if (user?.adultVerified && user?.verificationStatus === 'VERIFIED') {
+      void refresh(tabRef.current);
+    }
+  }, [user?.id, user?.adultVerified, user?.verificationStatus]);
 
   const currentProfilesCount = Array.isArray(data?.profiles) ? data.profiles.length : 0;
   useEffect(() => {
@@ -409,6 +510,19 @@ function HomeScreen() {
     if (!p || typeof p !== 'object') return;
     setWsEvent(p);
     const event = String(p.event || '');
+    if (event === 'age_verification:updated') {
+      void api<any>('/api/auth/me')
+        .then((res) => {
+          if (res?.user) {
+            if (res.user.adultVerified && res.user.verificationStatus === 'VERIFIED') {
+              setShowVerificationSuccess(true);
+            }
+            setUser(res.user);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
     const watchEvents = [
       'match:new',
       'chat:message',
@@ -499,7 +613,9 @@ function HomeScreen() {
         method === 'GET' ? { method } : { method, body: JSON.stringify(body) }
       );
       setData((d: any) => ({ ...(d || {}), ...(x || {}) }));
-      await refresh(tabRef.current);
+      if (!path.startsWith('/api/auth/')) {
+        await refresh(tabRef.current);
+      }
       return x;
     } catch (e: any) {
       setErr(e?.message || 'Request failed');
@@ -590,6 +706,86 @@ function HomeScreen() {
     if (x?.token) {
       await setToken(x.token);
       setUser(x.user);
+      await refresh(tabRef.current);
+    }
+  }
+
+  async function sendPhoneOtp() {
+    if (busy) return;
+    setErr('');
+    setOtpStatusMsg('');
+    if (!/^\d{7,14}$/.test(phoneNumber.replace(/\D/g, ''))) {
+      setErr('Please enter a valid mobile number.');
+      return;
+    }
+    const res: any = await act('/api/auth/otp/send', {
+      countryCode,
+      phone: phoneNumber,
+    });
+    if (res?.ok) {
+      setOtpSent(true);
+      setResendCooldown(res.cooldownSec || 60);
+      setOtpStatusMsg(`OTP sent to ${res.phone}. Expires in 5 minutes.`);
+    }
+  }
+
+  async function verifyPhoneOtp() {
+    if (busy) return;
+    setErr('');
+    setOtpStatusMsg('');
+    if (!/^\d{6}$/.test(otpCode.trim())) {
+      setErr('Enter the 6-digit OTP sent to your phone.');
+      return;
+    }
+    const res: any = await act('/api/auth/otp/verify', {
+      countryCode,
+      phone: phoneNumber,
+      code: otpCode.trim(),
+      name: name.trim() || undefined,
+      city: city.trim() || 'Mumbai',
+      age: Number(age) || 22,
+      adultConfirmed,
+    });
+    if (res?.token) {
+      await setToken(res.token);
+      setUser(res.user);
+      await refresh(tabRef.current);
+    }
+  }
+
+  async function startGoogleSignIn() {
+    if (busy) return;
+    setErr('');
+    if (googleWebBridgeConfigured) {
+      try {
+        await Linking.openURL(`${API_BASE_URL}/api/auth/google/start?platform=mobile`);
+      } catch {
+        setErr('Unable to open Google Sign-In in your browser.');
+      }
+      return;
+    }
+    if (!googleClientId) {
+      setErr(
+        'Google Sign-In requires GOOGLE_WEB_CLIENT_ID & GOOGLE_WEB_CLIENT_SECRET on Render (recommended) or EXPO_PUBLIC_GOOGLE_CLIENT_ID + GOOGLE_ANDROID_CLIENT_ID.'
+      );
+      return;
+    }
+    const redirectUri = Linking.createURL('auth/google');
+    const nonce = Math.random().toString(36).slice(2);
+    const authUrl =
+      'https://accounts.google.com/o/oauth2/v2/auth?' +
+      new URLSearchParams({
+        client_id: googleClientId,
+        redirect_uri: redirectUri,
+        response_type: 'id_token',
+        scope: 'openid email profile',
+        nonce,
+        prompt: 'select_account',
+      }).toString();
+    try {
+      await Linking.openURL(authUrl);
+    } catch {
+      setErr('Unable to open Google Sign-In in your browser.');
     }
   }
 
@@ -629,6 +825,7 @@ function HomeScreen() {
     if (result?.token) {
       await setToken(result.token);
       setUser(result.user);
+      await refresh(tabRef.current);
     }
   }
 
@@ -778,7 +975,14 @@ function HomeScreen() {
       >
         <StatusBar style={isDark ? 'light' : 'dark'} />
         <ScrollView
-          contentContainerStyle={[s.auth, isDark && s.darkRoot]}
+          contentContainerStyle={[
+            s.auth,
+            isDark && s.darkRoot,
+            {
+              paddingTop: Math.max(18, insets.top + 12),
+              paddingBottom: Math.max(28, insets.bottom + 18),
+            },
+          ]}
           keyboardShouldPersistTaps="handled"
         >
           {/* Auth Top Bar */}
@@ -827,47 +1031,51 @@ function HomeScreen() {
               Map.
             </Text>
 
-            <Text style={[s.demoLabel, isDark && s.darkMuted]}>
-              Instant Two-Device Explorer Test Accounts
-            </Text>
-            <View style={s.demoRow}>
-              <ScalePressable
-                disabled={busy}
-                onPress={() => demoLogin('soniya')}
-                style={[s.demoCard, isDark && s.darkCard]}
-              >
-                <Image
-                  source={require('../assets/images/demo_portrait_soniya_1797514955562.jpg')}
-                  style={s.demoPhoto}
-                />
-                <View style={s.demoMeta}>
-                  <Text style={[s.demoTitle, isDark && s.darkText]} numberOfLines={2}>
-                    Sign in as Soniya
-                  </Text>
-                  <Text style={[s.demoSub, isDark && s.darkMuted]}>Explorer 1 · Age 22</Text>
-                </View>
-              </ScalePressable>
+            {demoLoginAllowed && (
+              <>
+                <Text style={[s.demoLabel, isDark && s.darkMuted]}>
+                  Explorer Test Accounts (18+ Verification Required)
+                </Text>
+                <View style={[s.demoRow, compactScreen && { flexDirection: 'column' }]}>
+                  <ScalePressable
+                    disabled={busy}
+                    onPress={() => demoLogin('soniya')}
+                    style={[s.demoCard, isDark && s.darkCard]}
+                  >
+                    <Image
+                      source={require('../assets/images/demo_portrait_soniya_1797514955562.jpg')}
+                      style={s.demoPhoto}
+                    />
+                    <View style={s.demoMeta}>
+                      <Text style={[s.demoTitle, isDark && s.darkText]} numberOfLines={2}>
+                        Sign in as Soniya
+                      </Text>
+                      <Text style={[s.demoSub, isDark && s.darkMuted]}>Test 1 · Age 22</Text>
+                    </View>
+                  </ScalePressable>
 
-              <ScalePressable
-                disabled={busy}
-                onPress={() => demoLogin('rohan')}
-                style={[s.demoCard, isDark && s.darkCard]}
-              >
-                <Image
-                  source={require('../assets/images/demo_portrait_rohan_1797514956221.jpg')}
-                  style={s.demoPhoto}
-                />
-                <View style={s.demoMeta}>
-                  <Text style={[s.demoTitle, isDark && s.darkText]} numberOfLines={2}>
-                    Sign in as Rohan
-                  </Text>
-                  <Text style={[s.demoSub, isDark && s.darkMuted]}>Explorer 2 · Age 24</Text>
+                  <ScalePressable
+                    disabled={busy}
+                    onPress={() => demoLogin('rohan')}
+                    style={[s.demoCard, isDark && s.darkCard]}
+                  >
+                    <Image
+                      source={require('../assets/images/demo_portrait_rohan_1797514956221.jpg')}
+                      style={s.demoPhoto}
+                    />
+                    <View style={s.demoMeta}>
+                      <Text style={[s.demoTitle, isDark && s.darkText]} numberOfLines={2}>
+                        Sign in as Rohan
+                      </Text>
+                      <Text style={[s.demoSub, isDark && s.darkMuted]}>Test 2 · Age 24</Text>
+                    </View>
+                  </ScalePressable>
                 </View>
-              </ScalePressable>
-            </View>
+              </>
+            )}
           </View>
 
-          {/* Segmented Auth Card */}
+          {/* Responsive Segmented Auth Card */}
           <View style={[s.authCard, isDark && s.darkCard]}>
             <View style={[s.segmentedTrack, isDark && s.darkSubCard]}>
               <Pressable
@@ -896,217 +1104,386 @@ function HomeScreen() {
                 style={[s.segmentedTab, mode === 'register' && s.segmentedTabActive]}
               >
                 <Text
+                  numberOfLines={1}
                   style={[
                     s.segmentedText,
                     isDark && s.darkMuted,
                     mode === 'register' && s.segmentedTextActive,
                   ]}
                 >
-                  Create 18+ Account
+                  Create 18+
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  setMode('phone');
+                  setErr('');
+                  setOtpStatusMsg('');
+                }}
+                style={[s.segmentedTab, mode === 'phone' && s.segmentedTabActive]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    s.segmentedText,
+                    isDark && s.darkMuted,
+                    mode === 'phone' && s.segmentedTextActive,
+                  ]}
+                >
+                  Phone OTP
                 </Text>
               </Pressable>
             </View>
 
-            {mode === 'register' && (
-              <View style={s.twoCol}>
-                <TextInput
-                  style={[s.input, { flex: 1 }, isDark && s.darkInput]}
-                  placeholder="First Name"
-                  placeholderTextColor={placeholderColor}
-                  value={name}
-                  onChangeText={setName}
-                  autoCapitalize="words"
-                />
-                <TextInput
-                  style={[s.input, { flex: 1 }, isDark && s.darkInput]}
-                  placeholder="City"
-                  placeholderTextColor={placeholderColor}
-                  value={city}
-                  onChangeText={setCity}
-                />
-              </View>
-            )}
-
-            <TextInput
-              style={[s.input, isDark && s.darkInput]}
-              placeholder="Email Address"
-              placeholderTextColor={placeholderColor}
-              autoCapitalize="none"
-              keyboardType="email-address"
-              value={email}
-              onChangeText={setEmail}
-            />
-
-            <View style={s.passwordRow}>
-              <TextInput
-                style={[s.input, s.passwordInput, isDark && s.darkInput]}
-                placeholder="Password (at least 6 characters)"
-                placeholderTextColor={placeholderColor}
-                secureTextEntry={!showPassword}
-                value={pass}
-                onChangeText={setPass}
-                autoCapitalize="none"
-              />
-              <ScalePressable
-                accessibilityRole="button"
-                accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
-                style={[s.passwordToggle, isDark && s.darkInput]}
-                onPress={() => setShowPassword((value) => !value)}
-              >
-                <Ionicons
-                  name={showPassword ? 'eye-off' : 'eye'}
-                  size={18}
-                  color={isDark ? '#f8f5ff' : C.purple}
-                />
-              </ScalePressable>
-            </View>
-
-            {mode === 'register' && (
+            {mode === 'phone' ? (
               <>
-                <TextInput
-                  style={[s.input, isDark && s.darkInput]}
-                  placeholder="Age (Strictly 18+)"
-                  placeholderTextColor={placeholderColor}
-                  keyboardType="number-pad"
-                  value={age}
-                  onChangeText={setAge}
-                />
-                <View style={[s.consent, isDark && s.darkSubCard]}>
-                  <Switch
-                    value={adultConfirmed}
-                    onValueChange={setAdultConfirmed}
-                    trackColor={{ false: '#d4cde0', true: C.pink }}
-                    thumbColor={C.white}
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ gap: 6, marginTop: 10 }}
+                >
+                  {['+91', '+1', '+44', '+61', '+971', '+65'].map((cc) => (
+                    <Pressable
+                      key={cc}
+                      onPress={() => setCountryCode(cc)}
+                      style={[
+                        s.chip,
+                        { marginTop: 0, paddingVertical: 6, paddingHorizontal: 11 },
+                        isDark && s.darkSubCard,
+                        countryCode === cc && s.chipOn,
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: '700',
+                          color: countryCode === cc ? '#fff' : isDark ? '#f8f5ff' : C.ink,
+                        }}
+                      >
+                        {cc}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+
+                <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                  <View style={[s.countryBadge, isDark && s.darkInput]}>
+                    <Text style={[s.countryBadgeText, isDark && s.darkText]}>{countryCode}</Text>
+                  </View>
+                  <TextInput
+                    style={[s.input, { flex: 1 }, isDark && s.darkInput]}
+                    placeholder="Mobile Number"
+                    placeholderTextColor={placeholderColor}
+                    keyboardType="phone-pad"
+                    value={phoneNumber}
+                    onChangeText={(v) => {
+                      setPhoneNumber(v);
+                      if (err) setErr('');
+                    }}
                   />
-                  <Text style={[s.consentText, isDark && s.darkMuted]}>
-                    I confirm I am at least 18 years old and agree to keep location sharing explicit
-                    and respectful.
-                  </Text>
                 </View>
+
+                {otpSent && (
+                  <>
+                    <TextInput
+                      style={[s.input, { letterSpacing: 4, fontWeight: '700' }, isDark && s.darkInput]}
+                      placeholder="Enter 6-digit OTP"
+                      placeholderTextColor={placeholderColor}
+                      keyboardType="number-pad"
+                      maxLength={6}
+                      value={otpCode}
+                      onChangeText={(v) => {
+                        setOtpCode(v);
+                        if (err) setErr('');
+                      }}
+                    />
+                    <TextInput
+                      style={[s.input, isDark && s.darkInput]}
+                      placeholder="First Name (required for new account)"
+                      placeholderTextColor={placeholderColor}
+                      value={name}
+                      onChangeText={setName}
+                    />
+                    <Pressable
+                      onPress={() => {
+                        setAdultConfirmed((v) => !v);
+                        if (err) setErr('');
+                      }}
+                      style={[s.consent, isDark && s.darkSubCard]}
+                    >
+                      <Switch
+                        value={adultConfirmed}
+                        onValueChange={setAdultConfirmed}
+                        trackColor={{ false: '#d4cde0', true: C.pink }}
+                        thumbColor={C.white}
+                      />
+                      <Text style={[s.consentText, isDark && s.darkMuted]}>
+                        I confirm I am at least 18 years old.
+                      </Text>
+                    </Pressable>
+                  </>
+                )}
+
+                {!!otpStatusMsg && (
+                  <Text style={{ color: '#15803d', fontSize: 12.5, marginTop: 10, fontWeight: '600' }}>
+                    {otpStatusMsg}
+                  </Text>
+                )}
+
+                {!!err && <Text style={s.error}>{err}</Text>}
+
+                {!otpSent ? (
+                  <ScalePressable
+                    disabled={busy}
+                    style={[s.primary, busy && { opacity: 0.72 }]}
+                    onPress={sendPhoneOtp}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      {busy && <ActivityIndicator size="small" color="#fff" />}
+                      <Text style={s.buttonText}>{busy ? 'Sending OTP…' : 'Send OTP'}</Text>
+                    </View>
+                  </ScalePressable>
+                ) : (
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
+                    <ScalePressable
+                      disabled={busy}
+                      style={[s.primary, { marginTop: 0, flex: 1 }, busy && { opacity: 0.72 }]}
+                      onPress={verifyPhoneOtp}
+                    >
+                      <Text style={s.buttonText}>{busy ? 'Verifying…' : 'Verify OTP'}</Text>
+                    </ScalePressable>
+                    <ScalePressable
+                      disabled={busy || resendCooldown > 0}
+                      style={[
+                        s.secondary,
+                        isDark && s.darkSubCard,
+                        { flex: 0, paddingHorizontal: 12 },
+                        (busy || resendCooldown > 0) && { opacity: 0.55 },
+                      ]}
+                      onPress={sendPhoneOtp}
+                    >
+                      <Text style={[s.linkCompact, isDark && s.darkText]}>
+                        {resendCooldown > 0 ? `${resendCooldown}s` : 'Resend'}
+                      </Text>
+                    </ScalePressable>
+                  </View>
+                )}
+              </>
+            ) : (
+              <>
+                {mode === 'register' && (
+                  <View style={[s.twoCol, compactScreen && { flexDirection: 'column' }]}>
+                    <TextInput
+                      style={[s.input, { flex: 1, minWidth: 130 }, isDark && s.darkInput]}
+                      placeholder="First Name"
+                      placeholderTextColor={placeholderColor}
+                      value={name}
+                      onChangeText={(v) => {
+                        setName(v);
+                        if (err) setErr('');
+                      }}
+                      autoCapitalize="words"
+                      returnKeyType="next"
+                      onSubmitEditing={() => cityInputRef.current?.focus()}
+                    />
+                    <TextInput
+                      ref={cityInputRef}
+                      style={[s.input, { flex: 1, minWidth: 130 }, isDark && s.darkInput]}
+                      placeholder="City"
+                      placeholderTextColor={placeholderColor}
+                      value={city}
+                      onChangeText={(v) => {
+                        setCity(v);
+                        if (err) setErr('');
+                      }}
+                      returnKeyType="next"
+                      onSubmitEditing={() => emailInputRef.current?.focus()}
+                    />
+                  </View>
+                )}
+
+                <TextInput
+                  ref={emailInputRef}
+                  style={[s.input, isDark && s.darkInput]}
+                  placeholder="Email Address"
+                  placeholderTextColor={placeholderColor}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  keyboardType="email-address"
+                  value={email}
+                  onChangeText={(v) => {
+                    setEmail(v);
+                    if (err) setErr('');
+                  }}
+                  returnKeyType="next"
+                  onSubmitEditing={() => passInputRef.current?.focus()}
+                />
+
+                <View style={s.passwordRow}>
+                  <TextInput
+                    ref={passInputRef}
+                    style={[s.input, s.passwordInput, isDark && s.darkInput]}
+                    placeholder="Password (at least 6 characters)"
+                    placeholderTextColor={placeholderColor}
+                    secureTextEntry={!showPassword}
+                    value={pass}
+                    onChangeText={(v) => {
+                      setPass(v);
+                      if (err) setErr('');
+                    }}
+                    autoCapitalize="none"
+                    returnKeyType={mode === 'login' ? 'go' : 'next'}
+                    onSubmitEditing={() => {
+                      if (mode === 'login') {
+                        void auth();
+                      } else {
+                        ageInputRef.current?.focus();
+                      }
+                    }}
+                  />
+                  <ScalePressable
+                    accessibilityRole="button"
+                    accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
+                    style={[s.passwordToggle, isDark && s.darkInput]}
+                    onPress={() => setShowPassword((value) => !value)}
+                  >
+                    <Ionicons
+                      name={showPassword ? 'eye-off' : 'eye'}
+                      size={18}
+                      color={isDark ? '#f8f5ff' : C.purple}
+                    />
+                  </ScalePressable>
+                </View>
+
+                {mode === 'register' && (
+                  <>
+                    <TextInput
+                      ref={ageInputRef}
+                      style={[s.input, isDark && s.darkInput]}
+                      placeholder="Age (Strictly 18+)"
+                      placeholderTextColor={placeholderColor}
+                      keyboardType="number-pad"
+                      value={age}
+                      onChangeText={(v) => {
+                        setAge(v);
+                        if (err) setErr('');
+                      }}
+                      returnKeyType="done"
+                    />
+                    <Pressable
+                      onPress={() => {
+                        setAdultConfirmed((v) => !v);
+                        if (err) setErr('');
+                      }}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: adultConfirmed }}
+                      style={[s.consent, isDark && s.darkSubCard]}
+                    >
+                      <Switch
+                        value={adultConfirmed}
+                        onValueChange={(v) => {
+                          setAdultConfirmed(v);
+                          if (err) setErr('');
+                        }}
+                        trackColor={{ false: '#d4cde0', true: C.pink }}
+                        thumbColor={C.white}
+                      />
+                      <Text style={[s.consentText, isDark && s.darkMuted]}>
+                        I confirm I am at least 18 years old and agree to keep location sharing explicit
+                        and respectful.
+                      </Text>
+                    </Pressable>
+                  </>
+                )}
+
+                {!!err && <Text style={s.error}>{err}</Text>}
+
+                <ScalePressable
+                  disabled={busy}
+                  style={[s.primary, busy && { opacity: 0.72 }]}
+                  onPress={auth}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    {busy && <ActivityIndicator size="small" color="#fff" />}
+                    <Text style={s.buttonText}>
+                      {busy
+                        ? mode === 'login'
+                          ? 'Signing in…'
+                          : 'Creating account…'
+                        : mode === 'login'
+                        ? 'Sign In'
+                        : 'Verify 18+ & Create Account'}
+                    </Text>
+                  </View>
+                </ScalePressable>
               </>
             )}
 
-            {!!err && <Text style={s.error}>{err}</Text>}
+            <View style={s.orRow}>
+              <View style={[s.orLine, isDark && { backgroundColor: 'rgba(236,72,153,0.2)' }]} />
+              <Text style={[s.muted, isDark && s.darkMuted, { marginTop: 0, fontSize: 11 }]}>OR</Text>
+              <View style={[s.orLine, isDark && { backgroundColor: 'rgba(236,72,153,0.2)' }]} />
+            </View>
 
             <ScalePressable
               disabled={busy}
-              style={[s.primary, busy && { opacity: 0.65 }]}
-              onPress={auth}
+              onPress={startGoogleSignIn}
+              style={[s.googleBtn, isDark && s.darkSubCard, busy && { opacity: 0.65 }]}
             >
-              <Text style={s.buttonText}>
-                {busy
-                  ? 'Please wait…'
-                  : mode === 'login'
-                  ? 'Sign In'
-                  : 'Verify 18+ & Create Account'}
-              </Text>
+              <View style={s.googleBadge}>
+                <Text style={s.googleG}>G</Text>
+              </View>
+              <Text style={[s.googleBtnText, isDark && s.darkText]}>Continue with Google</Text>
             </ScalePressable>
-          </View>
 
-          {/* Wireless Debugging / Local Backend URL Switcher */}
-          <View style={[s.authCard, isDark && s.darkCard, { marginTop: 2 }]}>
-            <Text style={[s.demoLabel, { marginTop: 0 }, isDark && s.darkMuted]}>
-              Backend Server URL ({API_BASE_URL})
-            </Text>
-            <Text style={[s.demoSub, isDark && s.darkMuted, { marginTop: 4 }]}>
-              Physical phone via Wireless ADB: tap ADB Reverse + run "adb reverse tcp:3000 tcp:3000" on PC.
-            </Text>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
-              {[
-                { label: 'ADB Reverse', url: 'http://127.0.0.1:3000' },
-                { label: 'PC Wi-Fi', url: 'http://10.74.66.158:3000' },
-                { label: 'Emulator', url: 'http://10.0.2.2:3000' },
-              ].map((preset) => (
-                <Pressable
-                  key={preset.url}
-                  onPress={() => {
-                    setServerUrlInput(preset.url);
-                    void setApiBaseUrl(preset.url).then(() => {
-                      setServerSavedMsg(`Selected ${preset.url}`);
-                      setErr('');
-                    });
-                  }}
-                  style={[
-                    s.chip,
-                    isDark && s.darkSubCard,
-                    API_BASE_URL === preset.url && s.chipOn,
-                  ]}
-                >
-                  <Text
-                    style={{
-                      fontSize: 11.5,
-                      fontWeight: '700',
-                      color: API_BASE_URL === preset.url ? '#fff' : isDark ? '#f8f5ff' : C.ink,
-                    }}
-                  >
-                    {preset.label}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8, alignItems: 'center' }}>
-              <TextInput
-                style={[s.input, { flex: 1, marginTop: 0, paddingVertical: 9 }, isDark && s.darkInput]}
-                value={serverUrlInput}
-                onChangeText={setServerUrlInput}
-                autoCapitalize="none"
-                placeholder="http://127.0.0.1:3000"
-                placeholderTextColor={placeholderColor}
-              />
-              <Pressable
-                onPress={() => {
-                  void setApiBaseUrl(serverUrlInput)
-                    .then((u) => {
-                      setServerUrlInput(u);
-                      setServerSavedMsg(`Saved ${u}`);
-                      setErr('');
-                    })
-                    .catch((e: any) => setErr(e?.message || 'Invalid URL'));
-                }}
-                style={[s.primary, { marginTop: 0, paddingVertical: 10, paddingHorizontal: 14 }]}
-              >
-                <Text style={s.buttonText}>Save</Text>
-              </Pressable>
-            </View>
             <Pressable
-              disabled={serverTesting}
-              onPress={async () => {
-                setServerTesting(true);
-                setServerSavedMsg('');
+              onPress={() => {
+                const nextMode = mode === 'login' ? 'register' : 'login';
+                setMode(nextMode);
+                if (nextMode === 'register') setAdultConfirmed(false);
                 setErr('');
-                try {
-                  const target = await setApiBaseUrl(serverUrlInput);
-                  setServerUrlInput(target);
-                  const res = await fetch(`${target}/api/map/catalog`);
-                  if (res.status > 0) {
-                    setServerSavedMsg(`Connected to ${target} (HTTP ${res.status})`);
-                  }
-                } catch {
-                  setErr(
-                    `Cannot reach ${serverUrlInput}. Make sure backend is running on PC port 3000 and run "adb reverse tcp:3000 tcp:3000" for ADB Reverse.`
-                  );
-                } finally {
-                  setServerTesting(false);
-                }
               }}
-              style={[
-                s.secondary,
-                isDark && s.darkSubCard,
-                { marginTop: 8, paddingVertical: 9, flex: 0 },
-              ]}
+              style={s.authSwitchFooter}
             >
-              <Text style={[s.linkCompact, isDark && s.darkText]}>
-                {serverTesting ? 'Testing connection…' : 'Test Backend Connection'}
+              <Text style={[s.muted, isDark && s.darkMuted, { fontSize: 12.5, textAlign: 'center' }]}>
+                {mode === 'login' ? 'New here? ' : 'Already have an account? '}
+                <Text style={{ color: C.pink, fontWeight: '800' }}>
+                  {mode === 'login' ? 'Create 18+ Account' : 'Sign In'}
+                </Text>
               </Text>
             </Pressable>
-            {!!serverSavedMsg && (
-              <Text style={{ color: '#15803d', fontSize: 11.5, marginTop: 6, fontWeight: '700' }}>
-                {serverSavedMsg}
-              </Text>
-            )}
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+    );
+  }
+
+  const isAdultVerified = Boolean(
+    user?.adultVerified && user?.verificationStatus === 'VERIFIED'
+  );
+
+  if (!isAdultVerified || showVerificationSuccess) {
+    return (
+      <AgeVerificationScreen
+        user={user}
+        dark={isDark}
+        onUserUpdated={(updated) => {
+          const wasVerified = Boolean(user?.adultVerified && user?.verificationStatus === 'VERIFIED');
+          const nowVerified = Boolean(updated?.adultVerified && updated?.verificationStatus === 'VERIFIED');
+          if (!wasVerified && nowVerified) {
+            setShowVerificationSuccess(true);
+          }
+          setUser(updated);
+        }}
+        onLoggedOut={() => {
+          setShowVerificationSuccess(false);
+          setUser(null);
+        }}
+        onContinueToApp={() => {
+          setShowVerificationSuccess(false);
+          void refresh(tabRef.current);
+        }}
+      />
     );
   }
 
@@ -1136,24 +1513,31 @@ function HomeScreen() {
   const userPhoto = resolveUri(user?.photos?.[0]);
 
   return (
-    <View style={[s.root, isDark && s.darkRoot]}>
+    <View style={[s.root, tab === 'Map' ? { backgroundColor: '#06070b' } : isDark && s.darkRoot]}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar style={isDark ? 'light' : 'dark'} />
+      <StatusBar style={tab === 'Map' || isDark ? 'light' : 'dark'} />
 
-      {/* Clean 3-Zone Header Matching Website */}
-      <View style={[s.header, isDark && s.darkHeader]}>
-        <Pressable
-          onPress={() => {
-            setTab('Discover');
-            void refresh('Discover');
-          }}
-          style={s.brandRow}
+      {/* Clean 3-Zone Header Matching Website (hidden on full-screen Snap Map) */}
+      {tab !== 'Map' && (
+        <View
+          style={[
+            s.header,
+            isDark && s.darkHeader,
+            { paddingTop: Math.max(14, insets.top + 8) },
+          ]}
         >
-          <View style={s.logoSquare}>
-            <Ionicons name="heart" size={18} color="#fff" />
-          </View>
-          <Text style={[s.logoText, isDark && s.darkText]}>PookieMatch</Text>
-        </Pressable>
+          <Pressable
+            onPress={() => {
+              setTab('Discover');
+              void refresh('Discover');
+            }}
+            style={s.brandRow}
+          >
+            <View style={s.logoSquare}>
+              <Ionicons name="heart" size={18} color="#fff" />
+            </View>
+            <Text style={[s.logoText, isDark && s.darkText]}>PookieMatch</Text>
+          </Pressable>
 
         <View style={s.headerRight}>
           <Pressable
@@ -1212,6 +1596,7 @@ function HomeScreen() {
           </Pressable>
         </View>
       </View>
+      )}
 
       {/* Global Real-Time Notification Banner */}
       {bannerNotice && (
@@ -1238,6 +1623,32 @@ function HomeScreen() {
         </View>
       )}
 
+      {tab === 'Map' ? (
+        <View style={{ flex: 1, paddingBottom: 56 + insets.bottom }}>
+          <MapScreen
+            user={user}
+            onUserUpdated={setUser}
+            onOpenAvatarStudio={() => {
+              setAvatarReturnTab('Map');
+              setTab('Avatar');
+            }}
+            onMessagePartner={(partnerId, partnerName) => {
+              const foundMatch = matches.find((m: any) => m?.otherUser?.id === partnerId);
+              setPendingPartnerChat({
+                partnerId,
+                partnerName,
+                matchId: foundMatch?.id || null,
+              });
+              if (foundMatch?.id) setOpenMatch(foundMatch.id);
+              setTab('Matches');
+              void refresh('Matches');
+            }}
+            dark={isDark}
+            event={wsEvent}
+            sendWsEvent={sendWsEvent}
+          />
+        </View>
+      ) : (
       <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled">
         <Animated.View
           style={{
@@ -1471,19 +1882,6 @@ function HomeScreen() {
             />
           )}
 
-          {tab === 'Map' && (
-            <MapScreen
-              user={user}
-              onUserUpdated={setUser}
-              onOpenAvatarStudio={() => {
-                setAvatarReturnTab('Map');
-                setTab('Avatar');
-              }}
-              dark={isDark}
-              event={wsEvent}
-            />
-          )}
-
           {tab === 'Avatar' && (
             <>
               <Pressable
@@ -1518,7 +1916,11 @@ function HomeScreen() {
                       {user?.name}, {user?.age}
                     </Text>
                     <Text style={[s.sectionSub, isDark && s.darkMuted]}>
-                      {user?.city || 'Nearby'} · Verified 18+ · {user?.activityStatus?.emoji || '✨'}{' '}
+                      {user?.city || 'Nearby'} ·{' '}
+                      {user?.adultVerified && user?.verificationStatus === 'VERIFIED'
+                        ? 'Verified 18+'
+                        : `Status: ${user?.verificationStatus || 'NOT_STARTED'}`}{' '}
+                      · {user?.activityStatus?.emoji || '✨'}{' '}
                       {user?.activityStatus?.label || 'Exploring'}
                     </Text>
                     <View style={s.statBadgesRow}>
@@ -1777,6 +2179,7 @@ function HomeScreen() {
           )}
         </Animated.View>
       </ScrollView>
+      )}
 
       {/* Mutual Match Celebration Modal Matching Website */}
       {matchModal && (
@@ -1918,7 +2321,12 @@ function HomeScreen() {
 
       {/* 6-Tab Mobile Bottom Navigation Bar with Icons Matching Website */}
       <View
-        style={[s.nav, isDark && s.darkHeader]}
+        style={[
+          s.nav,
+          isDark && s.darkHeader,
+          tab === 'Map' && { backgroundColor: '#0b0c12', borderColor: 'rgba(255,255,255,0.12)' },
+          { paddingBottom: Math.max(10, insets.bottom + 6) },
+        ]}
         onLayout={(e) => setNavWidth(e.nativeEvent.layout.width)}
       >
         {navWidth > 0 && (
@@ -1970,9 +2378,11 @@ function HomeScreen() {
 
 export default function Home() {
   return (
-    <HomeErrorBoundary>
-      <HomeScreen />
-    </HomeErrorBoundary>
+    <SafeAreaProvider>
+      <HomeErrorBoundary>
+        <HomeScreen />
+      </HomeErrorBoundary>
+    </SafeAreaProvider>
   );
 }
 
@@ -2152,9 +2562,47 @@ const s = StyleSheet.create({
     alignItems: 'center',
   },
   segmentedTabActive: { backgroundColor: C.pink },
-  segmentedText: { fontSize: 13, fontWeight: '700', color: C.muted },
+  segmentedText: { fontSize: 12, fontWeight: '700', color: C.muted },
   segmentedTextActive: { color: '#fff' },
-  twoCol: { flexDirection: 'row', gap: 8 },
+  authSwitchFooter: { marginTop: 12, paddingVertical: 4, alignItems: 'center' },
+  orRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 14 },
+  orLine: { flex: 1, height: 1, backgroundColor: C.line },
+  googleBtn: {
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    borderWidth: 1,
+    borderColor: C.line,
+    backgroundColor: C.white,
+    borderRadius: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+  },
+  googleBadge: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: '#f1f5f9',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  googleG: { fontSize: 14, fontWeight: '900', color: '#4285F4' },
+  googleBtnText: { fontSize: 14, fontWeight: '700', color: C.ink },
+  countryBadge: {
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: C.line,
+    backgroundColor: '#f7f1fc',
+    borderRadius: 13,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  countryBadgeText: { fontSize: 14, fontWeight: '800', color: C.ink },
+  twoCol: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
   content: { padding: 16, paddingBottom: 116 },
   sectionTitle: { fontSize: 22, fontWeight: '800', color: C.ink },
   sectionSub: { fontSize: 12.5, color: C.muted, marginTop: 2 },

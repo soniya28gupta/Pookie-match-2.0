@@ -1,0 +1,62 @@
+services:
+  - type: web
+    name: pookie-match-2-0
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_URL
+        value: https://pookie-match-2-0.onrender.com
+      - key: VITE_API_BASE_URL
+        value: https://pookie-match-2-0.onrender.com
+      # For persistent DB across redeploys on paid Render plans, mount a disk at /var/data and set DATA_DIR=/var/data
+      - key: DATA_DIR
+        value: ./data
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_WEB_CLIENT_ID
+        sync: false
+      - key: GOOGLE_WEB_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_ANDROID_CLIENT_ID
+        sync: false
+      - key: GOOGLE_ALLOWED_CLIENT_IDS
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM_NUMBER
+        sync: false
+      - key: MSG91_AUTH_KEY
+        sync: false
+      - key: MSG91_TEMPLATE_ID
+        sync: false
+      - key: OTP_HMAC_SECRET
+        generateValue: true
+      - key: ALLOW_DEMO_LOGIN
+        value: "false"
+      - key: AGE_VERIFICATION_PROVIDER
+        sync: false
+      - key: PERSONA_API_KEY
+        sync: false
+      - key: PERSONA_TEMPLATE_ID
+        sync: false
+      - key: PERSONA_WEBHOOK_SECRET
+        sync: false
+      - key: VERIFF_API_KEY
+        sync: false
+      - key: VERIFF_SHARED_SECRET
+        sync: false
+      - key: SUMSUB_APP_TOKEN
+        sync: false
+      - key: SUMSUB_SECRET_KEY
+        sync: false
+      - key: SUMSUB_LEVEL_NAME
+        sync: false
+      - key: SUMSUB_WEBHOOK_SECRET
+        sync: false

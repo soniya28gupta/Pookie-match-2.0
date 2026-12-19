@@ -6,9 +6,18 @@ import { createExpoWebGLRenderer } from './threeRenderer';
 
 export type Avatar3DConfig = {
   skinTone: string;
+  faceShape?: 'oval' | 'round' | 'heart' | 'square';
   hairStyle: string;
   hairColor: string;
+  eyes?: 'bright' | 'hazel' | 'cat' | 'dreamy';
+  eyebrows?: 'soft' | 'arched' | 'bold' | 'relaxed';
+  nose?: 'button' | 'classic' | 'petite';
+  mouth?: 'smile' | 'grin' | 'smirk' | 'chill';
+  outfit?: string;
   outfitColor: string;
+  bottom?: 'jeans' | 'joggers' | 'shorts' | 'skirt';
+  bottomColor?: string;
+  shoes?: 'sneakers' | 'boots' | 'loafers';
   accessory: string;
   expression: string;
   pose: string;
@@ -48,34 +57,55 @@ export function buildAvatarGroup(config: Avatar3DConfig): {
   shadowPlane.position.y = 0.01;
   group.add(shadowPlane);
 
-  // Legs
-  const legGeo = new THREE.CapsuleGeometry(0.11, 0.32, 6, 12);
-  const pantMat = new THREE.MeshStandardMaterial({ color: '#272038', roughness: 0.72, metalness: 0.05 });
+  // Bottoms / Legs
+  const pantColor =
+    config.bottomColor ||
+    (config.bottom === 'jeans'
+      ? '#2563eb'
+      : config.bottom === 'shorts'
+      ? '#334155'
+      : config.bottom === 'skirt'
+      ? '#be185d'
+      : '#272038');
+  const legLen = config.bottom === 'shorts' ? 0.28 : 0.34;
+  const legGeo = new THREE.CapsuleGeometry(0.11, legLen, 6, 12);
+  const pantMat = new THREE.MeshStandardMaterial({ color: pantColor, roughness: 0.72, metalness: 0.05 });
   const leftLeg = new THREE.Mesh(legGeo, pantMat);
   leftLeg.position.set(-0.16, 0.28, 0);
   const rightLeg = new THREE.Mesh(legGeo, pantMat);
   rightLeg.position.set(0.16, 0.28, 0);
   group.add(leftLeg, rightLeg);
 
-  // Shoes
-  const shoeGeo = new THREE.BoxGeometry(0.18, 0.1, 0.28);
-  const shoeMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.4, metalness: 0.1 });
+  // Shoes (sneakers | boots | loafers)
+  const shoeHeight = config.shoes === 'boots' ? 0.16 : 0.1;
+  const shoeGeo = new THREE.BoxGeometry(0.18, shoeHeight, 0.28);
+  const shoeColor = config.shoes === 'boots' ? '#f59e0b' : config.shoes === 'loafers' ? '#1f2937' : '#ffffff';
+  const shoeMat = new THREE.MeshStandardMaterial({ color: shoeColor, roughness: 0.38, metalness: 0.12 });
   const leftShoe = new THREE.Mesh(shoeGeo, shoeMat);
-  leftShoe.position.set(-0.16, 0.06, 0.04);
+  leftShoe.position.set(-0.16, shoeHeight / 2 + 0.01, 0.04);
   const rightShoe = new THREE.Mesh(shoeGeo, shoeMat);
-  rightShoe.position.set(0.16, 0.06, 0.04);
+  rightShoe.position.set(0.16, shoeHeight / 2 + 0.01, 0.04);
   group.add(leftShoe, rightShoe);
 
-  // Torso
-  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.42, 8, 16), outfitMat);
+  // Torso & Top Style
+  const torsoRadius = config.outfit === 'blazer' || config.outfit === 'jacket' ? 0.3 : 0.28;
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(torsoRadius, 0.42, 8, 16), outfitMat);
   torso.position.y = 0.86;
   group.add(torso);
 
-  // Collar accent
+  // Collar / Backpack / Hoodie accent
   const collar = new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.045, 8, 20), accentMat);
   collar.rotation.x = Math.PI / 2;
   collar.position.y = 1.16;
   group.add(collar);
+  if (config.outfit === 'hoodie' || config.outfit === 'jacket') {
+    const pack = new THREE.Mesh(
+      new THREE.BoxGeometry(0.32, 0.36, 0.16),
+      new THREE.MeshStandardMaterial({ color: '#FFFC00', roughness: 0.45 })
+    );
+    pack.position.set(0, 0.88, -0.26);
+    group.add(pack);
+  }
 
   // Arms
   const armGeo = new THREE.CapsuleGeometry(0.085, 0.34, 6, 10);
@@ -87,21 +117,48 @@ export function buildAvatarGroup(config: Avatar3DConfig): {
   rightArm.rotation.z = -0.18;
   group.add(leftArm, rightArm);
 
-  // Head Group
+  // Head Group with Face Shape
   const head = new THREE.Group();
   head.position.y = 1.52;
   const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.34, 24, 20), skinMat);
+  if (config.faceShape === 'round') cranium.scale.set(1.06, 0.96, 1.0);
+  else if (config.faceShape === 'square') cranium.scale.set(1.04, 1.0, 0.98);
+  else if (config.faceShape === 'heart') cranium.scale.set(0.98, 1.04, 1.0);
   head.add(cranium);
 
+  // Eyebrows
+  const browMat = new THREE.MeshStandardMaterial({ color: config.hairColor || '#1b1128', roughness: 0.5 });
+  const browGeo = new THREE.BoxGeometry(0.1, 0.022, 0.025);
+  const browL = new THREE.Mesh(browGeo, browMat);
+  browL.position.set(-0.11, 0.11, 0.315);
+  const browR = new THREE.Mesh(browGeo, browMat);
+  browR.position.set(0.11, 0.11, 0.315);
+  if (config.eyebrows === 'arched') {
+    browL.rotation.z = 0.16;
+    browR.rotation.z = -0.16;
+  } else if (config.eyebrows === 'bold') {
+    browL.scale.y = 1.6;
+    browR.scale.y = 1.6;
+  }
+  head.add(browL, browR);
+
   // Eyes & Expression
-  const leftEye = new THREE.Mesh(new THREE.SphereGeometry(0.042, 12, 12), darkMat);
+  const eyeColor = config.eyes === 'hazel' ? '#6b4226' : config.eyes === 'dreamy' ? '#4c1d95' : '#1b1128';
+  const irisMat = new THREE.MeshStandardMaterial({ color: eyeColor, roughness: 0.25, metalness: 0.15 });
+  const leftEye = new THREE.Mesh(new THREE.SphereGeometry(0.044, 12, 12), irisMat);
   leftEye.position.set(-0.11, 0.03, 0.305);
-  const rightEye = new THREE.Mesh(new THREE.SphereGeometry(0.042, 12, 12), darkMat);
+  const rightEye = new THREE.Mesh(new THREE.SphereGeometry(0.044, 12, 12), irisMat);
   rightEye.position.set(0.11, 0.03, 0.305);
   if (config.expression === 'wink') {
     rightEye.scale.set(1.2, 0.25, 1);
   }
   head.add(leftEye, rightEye);
+
+  // Nose
+  const noseSize = config.nose === 'classic' ? 0.035 : config.nose === 'petite' ? 0.022 : 0.028;
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(noseSize, 10, 10), skinMat);
+  nose.position.set(0, -0.02, 0.345);
+  head.add(nose);
 
   // Blush cheeks
   const blushMat = new THREE.MeshStandardMaterial({ color: '#fb7185', roughness: 0.7 });
@@ -112,14 +169,15 @@ export function buildAvatarGroup(config: Avatar3DConfig): {
   cheekR.position.x = 0.19;
   head.add(cheekL, cheekR);
 
-  // Smile arc
-  const smileGeo = new THREE.TorusGeometry(0.07, 0.015, 8, 16, Math.PI);
+  // Mouth style
+  const mouthRadius = config.mouth === 'grin' ? 0.09 : config.mouth === 'chill' ? 0.05 : 0.072;
+  const smileGeo = new THREE.TorusGeometry(mouthRadius, 0.016, 8, 16, Math.PI);
   const smile = new THREE.Mesh(
     smileGeo,
     new THREE.MeshStandardMaterial({ color: '#9f1239', roughness: 0.4 })
   );
-  smile.rotation.z = Math.PI;
-  smile.position.set(0, -0.08, 0.31);
+  smile.rotation.z = config.mouth === 'smirk' ? Math.PI + 0.18 : Math.PI;
+  smile.position.set(0, -0.09, 0.312);
   head.add(smile);
 
   // Hair styles

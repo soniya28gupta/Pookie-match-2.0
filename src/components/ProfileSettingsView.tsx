@@ -79,7 +79,11 @@ export function ProfileSettingsView({
               {currentUser.name}, {currentUser.age}
             </h2>
             <p className="text-xs sm:text-sm text-[var(--pm-text-muted)]">
-              {currentUser.city} · Verified 18+ · {currentUser.activityStatus.emoji} {currentUser.activityStatus.label}
+              {currentUser.city} ·{' '}
+              {currentUser.adultVerified && currentUser.verificationStatus === 'VERIFIED'
+                ? 'Verified 18+'
+                : `Status: ${currentUser.verificationStatus || 'NOT_STARTED'}`}{' '}
+              · {currentUser.activityStatus.emoji} {currentUser.activityStatus.label}
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-3 text-xs font-mono-num">
               <span className="inline-flex items-center gap-1 text-amber-500 font-semibold">

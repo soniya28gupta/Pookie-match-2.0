@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react';
-import { Heart, ShieldCheck, Sparkles, UserCheck } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Heart, Phone, ShieldCheck, Sparkles, UserCheck } from 'lucide-react';
 import { apiFetch, setStoredToken } from '../lib/api';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import type { UserProfile } from '../types';
@@ -8,16 +8,181 @@ interface AuthGateProps {
   onAuthenticated: (user: UserProfile) => void;
 }
 
+const COUNTRY_CODES = [
+  { code: '+91', label: 'IN (+91)' },
+  { code: '+1', label: 'US (+1)' },
+  { code: '+44', label: 'UK (+44)' },
+  { code: '+61', label: 'AU (+61)' },
+  { code: '+971', label: 'AE (+971)' },
+  { code: '+65', label: 'SG (+65)' },
+];
+
+function GoogleIcon() {
+  return (
+    <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M23.745 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-8.97Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+      />
+    </svg>
+  );
+}
+
 export function AuthGate({ onAuthenticated }: AuthGateProps) {
-  const [tab, setTab] = useState<'login' | 'register'>('login');
+  const [tab, setTab] = useState<'login' | 'register' | 'phone'>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [age, setAge] = useState('22');
   const [city, setCity] = useState('Mumbai');
   const [adultConfirmed, setAdultConfirmed] = useState(false);
+  const [countryCode, setCountryCode] = useState('+91');
+  const [phone, setPhone] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [googleClientId, setGoogleClientId] = useState<string | null>(null);
+  const [googleConfigured, setGoogleConfigured] = useState(false);
+  const [demoLoginAllowed, setDemoLoginAllowed] = useState(false);
+  const [otpStatus, setOtpStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    apiFetch<{ googleConfigured?: boolean; googleClientId?: string | null; demoLoginAllowed?: boolean }>('/api/auth/providers')
+      .then((res) => {
+        setGoogleConfigured(Boolean(res.googleConfigured && res.googleClientId));
+        setGoogleClientId(res.googleClientId || null);
+        setDemoLoginAllowed(Boolean(res.demoLoginAllowed));
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = setTimeout(() => setResendCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [resendCooldown]);
+
+  async function handleGoogleSignIn() {
+    setError(null);
+    if (!googleConfigured || !googleClientId) {
+      setError('Google Sign-In requires GOOGLE_CLIENT_ID configured in backend environment variables.');
+      return;
+    }
+    setLoading(true);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const w = window as unknown as { google?: any };
+        if (w.google?.accounts?.id) {
+          resolve();
+          return;
+        }
+        const script = document.createElement('script');
+        script.src = 'https://accounts.google.com/gsi/client';
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('Failed to load Google Identity Services.'));
+        document.head.appendChild(script);
+      });
+
+      const w = window as unknown as { google?: any };
+      if (!w.google?.accounts?.id) {
+        throw new Error('Google Sign-In is unavailable in this browser.');
+      }
+
+      const idToken = await new Promise<string>((resolve, reject) => {
+        w.google.accounts.id.initialize({
+          client_id: googleClientId,
+          callback: (resp: { credential?: string }) => {
+            if (resp?.credential) resolve(resp.credential);
+            else reject(new Error('Google Sign-In was cancelled.'));
+          },
+        });
+        w.google.accounts.id.prompt((notification: { isNotDisplayed?: () => boolean; isSkippedMoment?: () => boolean }) => {
+          if (notification.isNotDisplayed?.() || notification.isSkippedMoment?.()) {
+            reject(new Error('Google One Tap could not display. Allow third-party sign-in popups or check authorized origins in Google Cloud Console.'));
+          }
+        });
+      });
+
+      const res = await apiFetch<{ user: UserProfile; token: string }>('/api/auth/google', {
+        method: 'POST',
+        body: JSON.stringify({ idToken, adultConfirmed: true, city }),
+      });
+      setStoredToken(res.token);
+      onAuthenticated(res.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google Sign-In failed');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleSendOtp() {
+    setError(null);
+    setOtpStatus(null);
+    if (!/^\d{7,14}$/.test(phone.replace(/\D/g, ''))) {
+      setError('Enter a valid mobile number (without spaces).');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; phone: string; cooldownSec?: number }>('/api/auth/otp/send', {
+        method: 'POST',
+        body: JSON.stringify({ countryCode, phone }),
+      });
+      setOtpSent(true);
+      setResendCooldown(res.cooldownSec || 60);
+      setOtpStatus(`OTP sent to ${res.phone}. Valid for 5 minutes.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send OTP');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleVerifyOtp() {
+    setError(null);
+    setOtpStatus(null);
+    if (!/^\d{6}$/.test(otpCode.trim())) {
+      setError('Enter the 6-digit OTP sent to your mobile number.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ user: UserProfile; token: string }>('/api/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          countryCode,
+          phone,
+          code: otpCode.trim(),
+          name: name.trim() || undefined,
+          city: city.trim() || 'Mumbai',
+          age: Number(age) || 22,
+          adultConfirmed,
+        }),
+      });
+      setStoredToken(res.token);
+      onAuthenticated(res.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'OTP verification failed');
+    } finally {
+      setLoading(false);
+    }
+  }
 
   async function handleDemoLogin(account: 'soniya' | 'rohan') {
     setLoading(true);
@@ -93,9 +258,10 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
             </p>
           </div>
 
+          {demoLoginAllowed && (
           <div className="mt-8 space-y-3">
             <p className="text-xs font-semibold text-[var(--pm-text-muted)]">
-              Instant Two-Device Explorer Test Accounts
+              Instant Two-Device Explorer Test Accounts (18+ Verification Required)
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
@@ -111,7 +277,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
                 />
                 <div className="min-w-0">
                   <div className="text-sm font-semibold truncate">Sign in as Soniya</div>
-                  <div className="text-xs text-[var(--pm-text-muted)] truncate">Explorer 1 · Age 22</div>
+                  <div className="text-xs text-[var(--pm-text-muted)] truncate">Test Account 1 · Age 22</div>
                 </div>
               </button>
 
@@ -128,15 +294,16 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
                 />
                 <div className="min-w-0">
                   <div className="text-sm font-semibold truncate">Sign in as Rohan</div>
-                  <div className="text-xs text-[var(--pm-text-muted)] truncate">Explorer 2 · Age 24</div>
+                  <div className="text-xs text-[var(--pm-text-muted)] truncate">Test Account 2 · Age 24</div>
                 </div>
               </button>
             </div>
             <p className="text-xs text-[var(--pm-text-muted)] flex items-center gap-1.5">
               <Sparkles className="h-3.5 w-3.5 text-pink-500 shrink-0" />
-              Open two tabs with Soniya &amp; Rohan to test live Sync, Chat, Calling, and 3D Map treasures.
+              Development test accounts cannot bypass third-party 18+ age verification.
             </p>
           </div>
+          )}
         </section>
 
         <section className="lg:col-span-6 rounded-3xl border border-[var(--pm-border)] bg-[var(--pm-surface)] p-6 sm:p-8 shadow-sm">
@@ -169,9 +336,134 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
             >
               Create 18+ Account
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('phone');
+                setError(null);
+                setOtpStatus(null);
+              }}
+              className={`flex-1 rounded-lg py-2.5 text-sm font-semibold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                tab === 'phone'
+                  ? 'bg-gradient-to-r from-pink-500 to-violet-600 text-white shadow-sm'
+                  : 'text-[var(--pm-text-muted)]'
+              }`}
+            >
+              <Phone className="h-3.5 w-3.5" />
+              <span>Mobile OTP</span>
+            </button>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          {tab === 'phone' ? (
+            <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-[var(--pm-text-muted)] mb-1.5">
+                  Mobile Number
+                </label>
+                <div className="flex gap-2">
+                  <select
+                    value={countryCode}
+                    onChange={(e) => setCountryCode(e.target.value)}
+                    aria-label="Country code"
+                    className="rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-3 py-2.5 text-sm outline-none focus:border-pink-500 shrink-0"
+                  >
+                    {COUNTRY_CODES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="tel"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    placeholder="Enter mobile number"
+                    className="w-full rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-3.5 py-2.5 text-sm outline-none focus:border-pink-500 font-mono-num"
+                  />
+                </div>
+              </div>
+
+              {otpSent && (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--pm-text-muted)] mb-1.5">
+                      6-Digit Verification Code
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value)}
+                      placeholder="123456"
+                      className="w-full rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-3.5 py-2.5 text-sm tracking-widest outline-none focus:border-pink-500 font-mono-num"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <input
+                      type="text"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Name (new users)"
+                      className="w-full rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-3.5 py-2 text-sm outline-none focus:border-pink-500"
+                    />
+                    <label className="flex items-center gap-2 rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-3 py-2 cursor-pointer text-xs text-[var(--pm-text-muted)]">
+                      <input
+                        type="checkbox"
+                        checked={adultConfirmed}
+                        onChange={(e) => setAdultConfirmed(e.target.checked)}
+                        className="h-4 w-4 accent-pink-500"
+                      />
+                      <span>Confirm 18+</span>
+                    </label>
+                  </div>
+                </>
+              )}
+
+              {otpStatus && (
+                <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+                  {otpStatus}
+                </div>
+              )}
+
+              {error && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-300">
+                  {error}
+                </div>
+              )}
+
+              {!otpSent ? (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleSendOtp}
+                  className="w-full min-h-[46px] rounded-xl bg-gradient-to-r from-pink-500 via-fuchsia-500 to-violet-600 px-5 py-3 text-sm font-semibold text-white shadow-md hover:opacity-95 disabled:opacity-60 cursor-pointer"
+                >
+                  {loading ? 'Sending OTP...' : 'Send OTP'}
+                </button>
+              ) : (
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handleVerifyOtp}
+                    className="flex-1 min-h-[46px] rounded-xl bg-gradient-to-r from-pink-500 via-fuchsia-500 to-violet-600 px-5 py-3 text-sm font-semibold text-white shadow-md hover:opacity-95 disabled:opacity-60 cursor-pointer"
+                  >
+                    {loading ? 'Verifying...' : 'Verify OTP'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading || resendCooldown > 0}
+                    onClick={handleSendOtp}
+                    className="rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-4 py-3 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    {resendCooldown > 0 ? `Resend (${resendCooldown}s)` : 'Resend OTP'}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit} className="space-y-4">
             {tab === 'register' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -256,7 +548,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
                     className="mt-0.5 h-4 w-4 accent-pink-500"
                   />
                   <span className="text-xs text-[var(--pm-text-muted)] leading-relaxed">
-                    I confirm I am at least 18 years old and agree to keep location sharing explicit and respectful.
+                    I confirm I am at least 18 years old and agree to complete third-party 18+ age verification after sign-in.
                   </span>
                 </label>
               </>
@@ -277,6 +569,23 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
               <span>{loading ? 'Please wait...' : tab === 'login' ? 'Sign In to PookieMatch' : 'Verify 18+ & Join'}</span>
             </button>
           </form>
+          )}
+
+          <div className="my-4 flex items-center gap-3 text-[11px] text-[var(--pm-text-muted)]">
+            <div className="h-px flex-1 bg-[var(--pm-border)]" />
+            <span>OR</span>
+            <div className="h-px flex-1 bg-[var(--pm-border)]" />
+          </div>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handleGoogleSignIn}
+            className="w-full min-h-[46px] rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface)] hover:bg-[var(--pm-surface-muted)] px-4 py-2.5 text-sm font-semibold text-[var(--pm-text)] transition-colors disabled:opacity-60 cursor-pointer flex items-center justify-center gap-2.5 shadow-sm"
+          >
+            <GoogleIcon />
+            <span>Continue with Google</span>
+          </button>
 
           <div className="mt-5 flex items-center gap-2 text-xs text-[var(--pm-text-muted)]">
             <ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0" />

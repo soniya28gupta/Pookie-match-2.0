@@ -428,7 +428,11 @@ export function DiscoverView({ onStartSync, onOpenChat, onStartCall }: DiscoverV
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1">
                       <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                      {currentProfile.isDemo ? 'Demo Profile' : 'Verified 18+'}
+                      {currentProfile.isDemo
+                        ? 'Demo Profile'
+                        : currentProfile.verificationStatus === 'VERIFIED'
+                        ? 'Verified 18+'
+                        : 'Pending Verification'}
                     </span>
                   </div>
 
