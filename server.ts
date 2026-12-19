@@ -73,13 +73,33 @@ const TILE_CACHE_DIR = path.join(DATA_DIR, 'tile-cache');
 const DEMO_ALLOWED = !IS_PROD || process.env.ALLOW_DEMO_LOGIN === 'true';
 let pool: Pool | null = null;
 
+function resolvePostgresSslConfig(connectionString?: string): { rejectUnauthorized: false } | undefined {
+  if (!connectionString) return { rejectUnauthorized: false };
+  try {
+    const parsed = new URL(connectionString);
+    const host = parsed.hostname.toLowerCase();
+    const sslMode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      sslMode === 'disable' ||
+      /^dpg-[a-z0-9-]+-a$/i.test(host)
+    ) {
+      return undefined;
+    }
+  } catch {
+    if (connectionString.includes('localhost') || connectionString.includes('127.0.0.1')) {
+      return undefined;
+    }
+  }
+  return { rejectUnauthorized: false };
+}
+
 function getPgPool(): Pool {
   if (!pool) {
     pool = new Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: process.env.DATABASE_URL?.includes('localhost') || process.env.DATABASE_URL?.includes('127.0.0.1')
-        ? undefined
-        : { rejectUnauthorized: false },
+      ssl: resolvePostgresSslConfig(process.env.DATABASE_URL),
       max: 10,
       connectionTimeoutMillis: 10000,
     });

@@ -118,6 +118,15 @@ export async function runPostgresAgeVerificationMigration(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const regCheck = await client.query(
+      "SELECT to_regclass('public.pookiematch_state') AS state_tbl"
+    );
+    if (!regCheck.rows[0]?.state_tbl) {
+      throw new Error(
+        'Table public.pookiematch_state does not exist in DATABASE_URL. Ensure DATABASE_URL points to pookiematch-db (dpg-dcin4v0m7kps73cvoe40-a) where pookiematch_state is initialized.'
+      );
+    }
+
     await client.query(`
       CREATE TABLE IF NOT EXISTS pookiematch_state_backups (
         id SERIAL PRIMARY KEY,

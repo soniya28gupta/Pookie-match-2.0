@@ -97,7 +97,13 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
     throw new Error('Your session expired. Please sign in again.');
   }
   if (!response.ok) {
-    if (response.status === 404 && (path.startsWith('/api/auth/otp') || path.startsWith('/api/map/memories') || path.startsWith('/api/auth/providers'))) {
+    if (
+      response.status === 404 &&
+      (path.startsWith('/api/auth/otp') ||
+        path.startsWith('/api/auth/providers') ||
+        path.startsWith('/api/age-verification') ||
+        path.startsWith('/api/map/memories'))
+    ) {
       throw new Error(
         `Endpoint ${path} returned 404. Deploy the latest server.ts update to Render (${API_BASE_URL}) to enable this feature.`
       );
