@@ -65,8 +65,12 @@ export default function App() {
       setBooting(false);
       return;
     }
-    apiFetch<{ user: UserProfile; token?: string }>('/api/auth/me')
+    apiFetch<{ authenticated?: boolean; user: UserProfile | null; token?: string }>('/api/auth/session')
       .then((res) => {
+        if (!res.authenticated || !res.user) {
+          setUser(null);
+          return;
+        }
         if (res.token && !getStoredToken()) {
           setStoredToken(res.token);
         }

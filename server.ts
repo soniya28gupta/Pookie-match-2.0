@@ -2093,6 +2093,28 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     res.json({ ok: true });
   });
 
+  app.get('/favicon.ico', (_req, res) => {
+    res.status(204).end();
+  });
+
+  app.get('/api/auth/session', async (req, res) => {
+    const token = extractToken(req);
+    const session = token ? db.sessions.find((s) => s.token === token && s.expiresAt > Date.now()) : undefined;
+    const user = session ? db.users.find((u) => u.id === session.userId) : undefined;
+    if (!user || !session) {
+      res.json({ authenticated: false, user: null });
+      return;
+    }
+    if (ensureDirectAdultAccess(user, Date.now())) {
+      try {
+        await persistDb();
+      } catch (err) {
+        console.error('Failed to persist direct adult promotion:', err);
+      }
+    }
+    res.json({ authenticated: true, user: sanitizeUser(user), token: session.token });
+  });
+
   app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     if (ensureDirectAdultAccess(user, Date.now())) {
