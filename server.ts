@@ -574,6 +574,14 @@ function getUpstreamTileUrl(theme: string, z: number, x: number, y: number): str
     const style = theme === 'dark' ? 'streets-v2-dark' : 'streets-v2';
     return [
       `https://api.maptiler.com/maps/${style}/256/${z}/${x}/${y}.png?key=${encodeURIComponent(maptilerKey)}`,
+      theme === 'dark'
+        ? `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${z}/${y}/${x}`
+        : `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`,
+    ];
+  }
+  if (theme === 'dark') {
+    return [
+      `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${z}/${y}/${x}`,
       `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`,
     ];
   }
@@ -584,8 +592,8 @@ function getUpstreamTileUrl(theme: string, z: number, x: number, y: number): str
     ];
   }
   return [
-    `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
     `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`,
+    `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
   ];
 }
 
@@ -957,12 +965,42 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   // Auth Endpoints & Identity Providers (Email/Password, Google OAuth, Mobile SMS OTP)
   const OTP_SECRET = process.env.OTP_HMAC_SECRET || crypto.randomBytes(32).toString('hex');
   interface OtpChallenge {
-    codeHash: string;
+    codeHash?: string;
+    widgetReqId?: string;
+    mode: 'direct' | 'msg91_widget';
     expiresAt: number;
     lastSentAt: number;
     attempts: number;
   }
   const otpChallenges = new Map<string, OtpChallenge>();
+  const usedWidgetTokenHashes = new Map<string, number>();
+
+  function hashWidgetAccessToken(token: string): string {
+    return crypto.createHmac('sha256', OTP_SECRET).update(`msg91_widget:${token}`).digest('hex');
+  }
+
+  function pruneUsedWidgetTokens() {
+    const now = Date.now();
+    for (const [h, exp] of usedWidgetTokenHashes.entries()) {
+      if (exp <= now) usedWidgetTokenHashes.delete(h);
+    }
+  }
+
+  function getMsg91WidgetConfig() {
+    const widgetId = (process.env.MSG91_WIDGET_ID || '').trim();
+    const tokenAuth = (process.env.MSG91_TOKEN_AUTH || '').trim();
+    const authKey = (process.env.MSG91_AUTH_KEY || '').trim();
+    return {
+      widgetName: 'SecureOTPWidgetES31',
+      scriptUrl: 'https://verify.msg91.com/otp-provider.js',
+      widgetId,
+      tokenAuth,
+      hasAuthKey: Boolean(authKey),
+      clientReady: Boolean(widgetId && tokenAuth),
+      serverReady: Boolean(authKey),
+      fullyConfigured: Boolean(widgetId && tokenAuth && authKey),
+    };
+  }
 
   function getGoogleClientIds(): string[] {
     return [
@@ -975,23 +1013,35 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       .filter(Boolean);
   }
 
-  function getSmsProviderInfo(): { configured: boolean; provider: 'twilio' | 'msg91' | null; missingEnv: string[] } {
+  function getSmsProviderInfo(): {
+    configured: boolean;
+    provider: 'msg91_widget' | 'twilio' | 'msg91' | null;
+    missingEnv: string[];
+  } {
+    const widget = getMsg91WidgetConfig();
+    if (widget.fullyConfigured) {
+      return { configured: true, provider: 'msg91_widget', missingEnv: [] };
+    }
     const twilioReady = Boolean(
       process.env.TWILIO_ACCOUNT_SID &&
       process.env.TWILIO_AUTH_TOKEN &&
       (process.env.TWILIO_FROM_NUMBER || process.env.TWILIO_MESSAGING_SERVICE_SID)
     );
     if (twilioReady) return { configured: true, provider: 'twilio', missingEnv: [] };
-    const msg91Ready = Boolean(process.env.MSG91_AUTH_KEY && process.env.MSG91_TEMPLATE_ID);
-    if (msg91Ready) return { configured: true, provider: 'msg91', missingEnv: [] };
+    const msg91LegacyReady = Boolean(process.env.MSG91_AUTH_KEY && process.env.MSG91_TEMPLATE_ID);
+    if (msg91LegacyReady) return { configured: true, provider: 'msg91', missingEnv: [] };
+
+    const missing: string[] = [];
+    if (!widget.hasAuthKey) missing.push('MSG91_AUTH_KEY');
+    if (!widget.widgetId) missing.push('MSG91_WIDGET_ID');
+    if (!widget.tokenAuth) missing.push('MSG91_TOKEN_AUTH');
+    if (missing.length === 0) {
+      missing.push('MSG91_WIDGET_ID', 'MSG91_TOKEN_AUTH');
+    }
     return {
       configured: false,
       provider: null,
-      missingEnv: [
-        'TWILIO_ACCOUNT_SID',
-        'TWILIO_AUTH_TOKEN',
-        'TWILIO_FROM_NUMBER (or MSG91_AUTH_KEY + MSG91_TEMPLATE_ID)',
-      ],
+      missingEnv: missing,
     };
   }
 
@@ -1004,8 +1054,126 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     return /^\+[1-9]\d{7,14}$/.test(full) ? full : null;
   }
 
+  function normalizeVerifiedIdentifierToE164(rawIdentifier: unknown): string | null {
+    if (typeof rawIdentifier !== 'string' && typeof rawIdentifier !== 'number') return null;
+    const cleaned = String(rawIdentifier).trim().replace(/[^\d+]/g, '');
+    const digits = cleaned.replace(/\D/g, '');
+    if (!/^[1-9]\d{7,14}$/.test(digits)) return null;
+    return `+${digits}`;
+  }
+
   function hashOtpCode(phone: string, code: string): string {
     return crypto.createHmac('sha256', OTP_SECRET).update(`${phone}:${code}`).digest('hex');
+  }
+
+  async function verifyMsg91WidgetAccessToken(
+    accessToken: string
+  ): Promise<{ ok: true; verifiedPhone: string } | { ok: false; status: number; error: string }> {
+    const authkey = (process.env.MSG91_AUTH_KEY || '').trim();
+    if (!authkey) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'MSG91 server verification requires MSG91_AUTH_KEY configured in server environment variables.',
+      };
+    }
+
+    const trimmedToken = accessToken.trim();
+    if (!trimmedToken || trimmedToken.length < 16 || trimmedToken.length > 4096) {
+      return { ok: false, status: 400, error: 'Valid MSG91 widget access-token is required.' };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const resp = await fetch('https://control.msg91.com/api/v5/widget/verifyAccessToken', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          authkey,
+          'access-token': trimmedToken,
+        }),
+        signal: controller.signal,
+      });
+      const body = (await resp.json().catch(() => ({}))) as {
+        type?: string;
+        message?: unknown;
+        data?: { mobile?: unknown; identifier?: unknown } | unknown;
+        code?: number | string;
+      };
+
+      if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success') {
+        const msg =
+          typeof body?.message === 'string' && body.message.trim()
+            ? body.message.trim()
+            : `MSG91 access-token verification failed (${resp.status}).`;
+        return { ok: false, status: resp.ok ? 401 : 502, error: msg };
+      }
+
+      const candidateIdentifier =
+        typeof body.message === 'string' || typeof body.message === 'number'
+          ? body.message
+          : typeof body.data === 'object' && body.data !== null
+          ? (body.data as { mobile?: unknown; identifier?: unknown }).mobile ??
+            (body.data as { identifier?: unknown }).identifier
+          : body.data;
+
+      const verifiedPhone = normalizeVerifiedIdentifierToE164(candidateIdentifier);
+      if (!verifiedPhone) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'MSG91 verification succeeded without a valid verified mobile number.',
+        };
+      }
+      return { ok: true, verifiedPhone };
+    } catch {
+      return { ok: false, status: 502, error: 'Unable to reach MSG91 verification gateway right now.' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function issueVerifiedPhoneSession(
+    verifiedPhone: string,
+    meta: { name?: unknown; adultConfirmed?: unknown; age?: unknown; city?: unknown },
+    res: Response,
+    req: Request
+  ): Promise<boolean> {
+    let user = db.users.find((u) => u.phone === verifiedPhone);
+    if (!user) {
+      const parsedAge = Number(meta.age) || 22;
+      if (meta.adultConfirmed !== true || parsedAge < 18) {
+        res.status(403).json({
+          error: 'Confirm you are 18+ to create an account with your mobile number.',
+          requiresAdultConsent: true,
+        });
+        return false;
+      }
+      const displayName =
+        typeof meta.name === 'string' && meta.name.trim().length >= 2
+          ? meta.name.trim()
+          : `Explorer ${verifiedPhone.slice(-4)}`;
+      user = buildNewStoredUser({
+        email: `phone.${verifiedPhone.replace(/\+/g, '')}@phone.pookiematch.local`,
+        name: displayName,
+        age: parsedAge,
+        city: typeof meta.city === 'string' ? meta.city : undefined,
+        phone: verifiedPhone,
+        provider: 'phone',
+      });
+      db.users.push(user);
+    } else {
+      user.phone = verifiedPhone;
+      const providers = new Set<AuthProviderId>(user.authProviders || ['phone']);
+      providers.add('phone');
+      user.authProviders = Array.from(providers);
+    }
+
+    await issueUserSession(user, res, req);
+    return true;
   }
 
   async function dispatchSmsOtp(phone: string, code: string): Promise<{ ok: boolean; error?: string }> {
@@ -1169,6 +1337,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   app.get('/api/auth/providers', (_req, res) => {
     const googleIds = getGoogleClientIds();
     const sms = getSmsProviderInfo();
+    const msg91Widget = getMsg91WidgetConfig();
     const ageCfg = getAgeVerificationProviderConfig();
     const webClientId = process.env.GOOGLE_WEB_CLIENT_ID || googleIds[0] || '';
     const webBridgeConfigured = Boolean(webClientId && process.env.GOOGLE_WEB_CLIENT_SECRET);
@@ -1178,6 +1347,16 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       googleWebBridgeConfigured: webBridgeConfigured,
       otpConfigured: sms.configured,
       otpProvider: sms.provider,
+      otpServerVerifyConfigured: msg91Widget.serverReady,
+      otpMissingEnv: sms.missingEnv,
+      msg91Widget: msg91Widget.fullyConfigured
+        ? {
+            widgetName: msg91Widget.widgetName,
+            scriptUrl: msg91Widget.scriptUrl,
+            widgetId: msg91Widget.widgetId,
+            tokenAuth: msg91Widget.tokenAuth,
+          }
+        : null,
       ageVerificationConfigured: ageCfg.configured,
       ageVerificationProvider: ageCfg.activeProvider,
       demoLoginAllowed: allowDemoLogin,
@@ -1396,6 +1575,47 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     await issueUserSession(user, res, req);
   });
 
+  app.post('/api/auth/otp/widget-verify', rateLimit('otp-verify', 15, 60_000), async (req, res) => {
+    const { accessToken, countryCode, phone, name, adultConfirmed, age, city } = req.body || {};
+    if (typeof accessToken !== 'string' || !accessToken.trim()) {
+      res.status(400).json({ error: 'MSG91 widget accessToken is required.' });
+      return;
+    }
+
+    pruneUsedWidgetTokens();
+    const tokenHash = hashWidgetAccessToken(accessToken.trim());
+    if (usedWidgetTokenHashes.has(tokenHash)) {
+      res.status(401).json({ error: 'OTP verification token has already been used. Please request a new OTP.' });
+      return;
+    }
+
+    const verified = await verifyMsg91WidgetAccessToken(accessToken);
+    if (!verified.ok) {
+      res.status(verified.status).json({ error: verified.error });
+      return;
+    }
+
+    if (phone) {
+      const requestedPhone = normalizePhoneNumber(countryCode || '+91', phone);
+      if (!requestedPhone || requestedPhone !== verified.verifiedPhone) {
+        res.status(401).json({
+          error: 'Verified mobile number from MSG91 does not match the entered mobile number.',
+        });
+        return;
+      }
+    }
+
+    const issued = await issueVerifiedPhoneSession(
+      verified.verifiedPhone,
+      { name, adultConfirmed, age, city },
+      res,
+      req
+    );
+    if (issued) {
+      usedWidgetTokenHashes.set(tokenHash, Date.now() + 24 * 60 * 60_000);
+    }
+  });
+
   app.post('/api/auth/otp/send', rateLimit('otp-send', 10, 60_000), async (req, res) => {
     const { countryCode, phone } = req.body || {};
     const normalized = normalizePhoneNumber(countryCode || '+91', phone);
@@ -1407,7 +1627,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     const smsInfo = getSmsProviderInfo();
     if (!smsInfo.configured) {
       res.status(503).json({
-        error: `Real SMS OTP requires server SMS credentials (${smsInfo.missingEnv.join(', ')}).`,
+        error: `MSG91 SecureOTPWidgetES31 requires ${smsInfo.missingEnv.join(', ')} in server environment variables.`,
         missingConfig: smsInfo.missingEnv,
       });
       return;
@@ -1421,6 +1641,53 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       return;
     }
 
+    if (smsInfo.provider === 'msg91_widget') {
+      const w = getMsg91WidgetConfig();
+      try {
+        const resp = await fetch('https://control.msg91.com/api/v5/widget/sendOtp', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            tokenAuth: w.tokenAuth,
+          },
+          body: JSON.stringify({
+            widgetId: w.widgetId,
+            tokenAuth: w.tokenAuth,
+            identifier: normalized.replace(/^\+/, ''),
+          }),
+        });
+        const body = (await resp.json().catch(() => ({}))) as {
+          type?: string;
+          message?: string;
+          reqId?: string;
+          data?: { reqId?: string; requestId?: string; request_id?: string };
+        };
+        const reqId =
+          (typeof body?.reqId === 'string' && body.reqId) ||
+          (typeof body?.data?.reqId === 'string' && body.data.reqId) ||
+          (typeof body?.data?.requestId === 'string' && body.data.requestId) ||
+          (typeof body?.data?.request_id === 'string' && body.data.request_id) ||
+          (typeof body?.message === 'string' ? body.message : '');
+        if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success' || !reqId) {
+          res.status(502).json({ error: body?.message || 'Failed to send OTP via MSG91 SecureOTPWidgetES31.' });
+          return;
+        }
+        otpChallenges.set(normalized, {
+          widgetReqId: reqId,
+          mode: 'msg91_widget',
+          expiresAt: now + 5 * 60_000,
+          lastSentAt: now,
+          attempts: 0,
+        });
+        res.json({ ok: true, phone: normalized, cooldownSec: 60, expiresInSec: 300, mode: 'msg91_widget' });
+        return;
+      } catch {
+        res.status(502).json({ error: 'Unable to reach MSG91 OTP widget gateway right now.' });
+        return;
+      }
+    }
+
     const code = String(crypto.randomInt(100000, 999999));
     const delivery = await dispatchSmsOtp(normalized, code);
     if (!delivery.ok) {
@@ -1430,19 +1697,69 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
 
     otpChallenges.set(normalized, {
       codeHash: hashOtpCode(normalized, code),
+      mode: 'direct',
       expiresAt: now + 5 * 60_000,
       lastSentAt: now,
       attempts: 0,
     });
-    res.json({ ok: true, phone: normalized, cooldownSec: 60, expiresInSec: 300 });
+    res.json({ ok: true, phone: normalized, cooldownSec: 60, expiresInSec: 300, mode: 'direct' });
+  });
+
+  app.post('/api/auth/otp/retry', rateLimit('otp-send', 10, 60_000), async (req, res) => {
+    const { countryCode, phone, retryChannel } = req.body || {};
+    const normalized = normalizePhoneNumber(countryCode || '+91', phone);
+    if (!normalized) {
+      res.status(400).json({ error: 'Please enter a valid mobile number.' });
+      return;
+    }
+    const now = Date.now();
+    const existing = otpChallenges.get(normalized);
+    if (existing && now - existing.lastSentAt < 60_000) {
+      const waitSec = Math.ceil((60_000 - (now - existing.lastSentAt)) / 1000);
+      res.status(429).json({ error: `Please wait ${waitSec}s before requesting another OTP.`, retryAfterSec: waitSec });
+      return;
+    }
+    const smsInfo = getSmsProviderInfo();
+    if (smsInfo.provider === 'msg91_widget' && existing?.mode === 'msg91_widget' && existing.widgetReqId) {
+      const w = getMsg91WidgetConfig();
+      try {
+        const resp = await fetch('https://control.msg91.com/api/v5/widget/retryOtp', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            tokenAuth: w.tokenAuth,
+          },
+          body: JSON.stringify({
+            widgetId: w.widgetId,
+            tokenAuth: w.tokenAuth,
+            reqId: existing.widgetReqId,
+            retryChannel: retryChannel ? String(retryChannel) : null,
+          }),
+        });
+        const body = (await resp.json().catch(() => ({}))) as { type?: string; message?: string };
+        if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success') {
+          res.status(502).json({ error: body?.message || 'Could not resend OTP via MSG91 widget.' });
+          return;
+        }
+        existing.lastSentAt = now;
+        existing.expiresAt = now + 5 * 60_000;
+        res.json({ ok: true, phone: normalized, cooldownSec: 60, expiresInSec: 300 });
+        return;
+      } catch {
+        res.status(502).json({ error: 'Unable to reach MSG91 retry endpoint.' });
+        return;
+      }
+    }
+    res.status(400).json({ error: 'Request an OTP first before resending.' });
   });
 
   app.post('/api/auth/otp/verify', rateLimit('otp-verify', 15, 60_000), async (req, res) => {
     const { countryCode, phone, code, name, adultConfirmed, age, city } = req.body || {};
     const normalized = normalizePhoneNumber(countryCode || '+91', phone);
     const cleanCode = String(code || '').trim();
-    if (!normalized || !/^\d{6}$/.test(cleanCode)) {
-      res.status(400).json({ error: 'Valid mobile number and 6-digit OTP are required.' });
+    if (!normalized || !/^\d{4,8}$/.test(cleanCode)) {
+      res.status(400).json({ error: 'Valid mobile number and OTP code are required.' });
       return;
     }
 
@@ -1460,6 +1777,82 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     }
     challenge.attempts += 1;
 
+    if (challenge.mode === 'msg91_widget' && challenge.widgetReqId) {
+      const w = getMsg91WidgetConfig();
+      try {
+        const verifyResp = await fetch('https://control.msg91.com/api/v5/widget/verifyOtp', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            tokenAuth: w.tokenAuth,
+          },
+          body: JSON.stringify({
+            widgetId: w.widgetId,
+            tokenAuth: w.tokenAuth,
+            reqId: challenge.widgetReqId,
+            otp: cleanCode,
+          }),
+        });
+        const verifyBody = (await verifyResp.json().catch(() => ({}))) as {
+          type?: string;
+          message?: string;
+          'access-token'?: string;
+          accessToken?: string;
+          data?: { 'access-token'?: string; accessToken?: string };
+        };
+        const rawAccessToken =
+          verifyBody['access-token'] ||
+          verifyBody.accessToken ||
+          verifyBody.data?.['access-token'] ||
+          verifyBody.data?.accessToken ||
+          (typeof verifyBody.message === 'string' && verifyBody.message.split('.').length === 3
+            ? verifyBody.message
+            : '');
+        if (!verifyResp.ok || String(verifyBody?.type || '').toLowerCase() !== 'success' || !rawAccessToken) {
+          res.status(401).json({ error: verifyBody?.message || 'Incorrect or expired OTP code.' });
+          return;
+        }
+
+        pruneUsedWidgetTokens();
+        const tokenHash = hashWidgetAccessToken(rawAccessToken);
+        if (usedWidgetTokenHashes.has(tokenHash)) {
+          res.status(401).json({ error: 'OTP verification token has already been used.' });
+          return;
+        }
+
+        const verified = await verifyMsg91WidgetAccessToken(rawAccessToken);
+        if (!verified.ok) {
+          res.status(verified.status).json({ error: verified.error });
+          return;
+        }
+        if (verified.verifiedPhone !== normalized) {
+          res.status(401).json({ error: 'Verified mobile number mismatch.' });
+          return;
+        }
+
+        const issued = await issueVerifiedPhoneSession(
+          verified.verifiedPhone,
+          { name, adultConfirmed, age, city },
+          res,
+          req
+        );
+        if (issued) {
+          usedWidgetTokenHashes.set(tokenHash, Date.now() + 24 * 60 * 60_000);
+          otpChallenges.delete(normalized);
+        }
+        return;
+      } catch {
+        res.status(502).json({ error: 'Unable to verify OTP with MSG91 gateway right now.' });
+        return;
+      }
+    }
+
+    if (!challenge.codeHash) {
+      res.status(400).json({ error: 'OTP challenge invalid. Please request a new code.' });
+      return;
+    }
+
     const candidateHash = hashOtpCode(normalized, cleanCode);
     const matched = crypto.timingSafeEqual(Buffer.from(challenge.codeHash, 'hex'), Buffer.from(candidateHash, 'hex'));
     if (!matched) {
@@ -1468,30 +1861,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     }
 
     otpChallenges.delete(normalized);
-
-    let user = db.users.find((u) => u.phone === normalized);
-    if (!user) {
-      const parsedAge = Number(age) || 22;
-      if (adultConfirmed !== true || parsedAge < 18) {
-        res.status(403).json({
-          error: 'Confirm you are 18+ to create an account with your mobile number.',
-          requiresAdultConsent: true,
-        });
-        return;
-      }
-      const displayName = typeof name === 'string' && name.trim().length >= 2 ? name.trim() : `Explorer ${normalized.slice(-4)}`;
-      user = buildNewStoredUser({
-        email: `phone.${normalized.replace(/\+/g, '')}@phone.pookiematch.local`,
-        name: displayName,
-        age: parsedAge,
-        city: typeof city === 'string' ? city : undefined,
-        phone: normalized,
-        provider: 'phone',
-      });
-      db.users.push(user);
-    }
-
-    await issueUserSession(user, res, req);
+    await issueVerifiedPhoneSession(normalized, { name, adultConfirmed, age, city }, res, req);
   });
 
   app.post('/api/auth/refresh', requireAuth, async (req: AuthedRequest, res) => {

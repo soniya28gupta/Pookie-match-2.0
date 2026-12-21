@@ -43,8 +43,13 @@ type Props = {
   sendWsEvent?: (event: string, payload: Record<string, unknown>) => boolean | void;
 };
 
-type MapTab = 'memories' | 'top_visited' | 'footsteps' | 'vibe_drop';
+type MapExperience = 'pookiematch' | 'snap';
+type PookieTab = 'video_drop' | 'memories' | 'people';
+type SnapTab = 'memories' | 'top_visited' | 'footsteps';
 type MapFilter = 'all' | 'us_two' | 'matches' | 'mine';
+
+const PM_PRIMARY = '#ec4899';
+const PM_INDIGO = '#2b1fd9';
 
 type Venue = {
   id: string;
@@ -52,6 +57,7 @@ type Venue = {
   address?: string;
   category?: string;
   distanceKm?: number;
+  calcDist?: number;
   lat?: number;
   lng?: number;
 };
@@ -116,15 +122,16 @@ function worldPixelToGeo(x: number, y: number, zoom: number) {
 }
 
 function getTileUrlCandidates(theme: 'dark' | 'bright', zoom: number, tileX: number, tileY: number): string[] {
-  const carto =
-    theme === 'dark'
-      ? `https://a.basemaps.cartocdn.com/dark_all/${zoom}/${tileX}/${tileY}.png`
-      : `https://a.basemaps.cartocdn.com/rastertiles/voyager/${zoom}/${tileX}/${tileY}.png`;
-  const arcgis = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${tileY}/${tileX}`;
+  if (theme === 'dark') {
+    return [
+      `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${zoom}/${tileY}/${tileX}`,
+      `${API_BASE_URL}/api/map/tiles/dark/${zoom}/${tileX}/${tileY}`,
+    ];
+  }
   return [
-    carto,
-    `${API_BASE_URL}/api/map/tiles/${theme}/${zoom}/${tileX}/${tileY}`,
-    arcgis,
+    `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${tileY}/${tileX}`,
+    `${API_BASE_URL}/api/map/tiles/bright/${zoom}/${tileX}/${tileY}`,
+    `https://tile.openstreetmap.org/${zoom}/${tileX}/${tileY}.png`,
   ];
 }
 
@@ -162,25 +169,44 @@ const MapTileImage = React.memo(function MapTileImage({
   if (stage >= candidates.length) return null;
 
   return (
-    <Image
-      key={`${tileKey}-${stage}-${retryNonce}`}
-      source={{ uri: candidates[stage], headers: { 'User-Agent': 'PookieMatchNative/2.0' } }}
-      onLoad={() => onLoaded(tileKey)}
-      onError={() => {
-        const next = stage + 1;
-        if (next < candidates.length) setStage(next);
-        else onAllFailed(tileKey);
-      }}
-      resizeMode="cover"
-      style={{
-        position: 'absolute',
-        width: size,
-        height: size,
-        left,
-        top,
-        backgroundColor: theme === 'dark' ? '#141923' : '#ece9e1',
-      }}
-    />
+    <>
+      <Image
+        key={`${tileKey}-${stage}-${retryNonce}`}
+        source={{ uri: candidates[stage], headers: { 'User-Agent': 'PookieMatchNative/2.0' } }}
+        onLoad={() => onLoaded(tileKey)}
+        onError={() => {
+          const next = stage + 1;
+          if (next < candidates.length) setStage(next);
+          else onAllFailed(tileKey);
+        }}
+        resizeMode="cover"
+        style={{
+          position: 'absolute',
+          width: size,
+          height: size,
+          left,
+          top,
+          backgroundColor: theme === 'dark' ? '#141923' : '#ece9e1',
+        }}
+      />
+      {theme === 'dark' && (
+        <Image
+          key={`${tileKey}-ref-${retryNonce}`}
+          source={{
+            uri: `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/${zoom}/${tileY}/${tileX}`,
+            headers: { 'User-Agent': 'PookieMatchNative/2.0' },
+          }}
+          resizeMode="cover"
+          style={{
+            position: 'absolute',
+            width: size,
+            height: size,
+            left,
+            top,
+          }}
+        />
+      )}
+    </>
   );
 });
 
@@ -195,14 +221,17 @@ export function MapScreen({
 }: Props) {
   const insets = useSafeAreaInsets();
   const window = useWindowDimensions();
-  const mapWidth = Math.max(280, window.width);
-  const mapHeight = Math.max(380, window.height - insets.bottom - 148);
+  const [stageSize, setStageSize] = useState({ width: window.width, height: Math.max(360, window.height * 0.68) });
+  const mapWidth = Math.max(280, stageSize.width || window.width);
+  const mapHeight = Math.max(300, stageSize.height || Math.max(360, window.height * 0.68));
 
-  const [mapTheme, setMapTheme] = useState<'dark' | 'bright'>('dark');
-  const [activeTab, setActiveTab] = useState<MapTab>('memories');
+  const [mapExperience, setMapExperience] = useState<MapExperience>('pookiematch');
+  const [pmTab, setPmTab] = useState<PookieTab>('memories');
+  const [snapTab, setSnapTab] = useState<SnapTab>('memories');
   const [filter, setFilter] = useState<MapFilter>('all');
-  const [radiusKm, setRadiusKm] = useState<number>(8);
+  const [radiusKm, setRadiusKm] = useState<number>(4);
   const [footstepsRange, setFootstepsRange] = useState<'today' | 'week' | 'all'>('all');
+  const mapTheme: 'dark' | 'bright' = mapExperience === 'snap' ? 'dark' : 'bright';
 
   const [mapCenter, setMapCenter] = useState(() =>
     Number.isFinite(user?.locationPrivacy?.lastLat) && Number.isFinite(user?.locationPrivacy?.lastLng)
@@ -243,6 +272,8 @@ export function MapScreen({
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [leaveModalOpen, setLeaveModalOpen] = useState(false);
   const [closetModalOpen, setClosetModalOpen] = useState(false);
+  const [placePickerOpen, setPlacePickerOpen] = useState(false);
+  const [memoriesListOpen, setMemoriesListOpen] = useState(false);
   const [sheetExpanded, setSheetExpanded] = useState(false);
 
   // Leave Memory composer state + isolated modal error (so Dropping... never hides errors)
@@ -898,34 +929,113 @@ export function MapScreen({
     ? { type: 'drop' as const, item: selectedDrop }
     : null;
 
+  const activeCoordsPixel = geoToWorldPixel(activeCoords.lat, activeCoords.lng, mapZoom);
+  const metersPerPixel =
+    (156543.03392 * Math.cos((activeCoords.lat * Math.PI) / 180)) / 2 ** mapZoom;
+  const radiusPx = Math.max(48, Math.min(mapWidth * 0.9, (radiusKm * 1000) / Math.max(0.5, metersPerPixel)));
+
+  const sortedVenuesWithDistance = useMemo(
+    () =>
+      [...venues]
+        .map((v) => ({
+          ...v,
+          calcDist:
+            v.lat != null && v.lng != null
+              ? haversineKm(activeCoords.lat, activeCoords.lng, v.lat, v.lng)
+              : v.distanceKm ?? 0.5,
+        }))
+        .sort((a, b) => a.calcDist - b.calcDist),
+    [venues, activeCoords.lat, activeCoords.lng]
+  );
+
+  const featuredVenue = selectedVenue || sortedVenuesWithDistance[0] || null;
+  const featuredDrop = useMemo(() => {
+    if (!featuredVenue) return drops[0] || null;
+    return (
+      drops.find((d) => d.venueId === featuredVenue.id || d.venueName === featuredVenue.name) ||
+      drops[0] ||
+      null
+    );
+  }, [drops, featuredVenue]);
+
+  const showMemoriesPins =
+    (mapExperience === 'pookiematch' && (pmTab === 'memories' || pmTab === 'video_drop')) ||
+    (mapExperience === 'snap' && snapTab === 'memories');
+  const showDropsPins = mapExperience === 'pookiematch' && pmTab === 'video_drop';
+  const showVenuePins =
+    (mapExperience === 'pookiematch' && pmTab === 'video_drop') ||
+    (mapExperience === 'snap' && snapTab === 'top_visited');
+  const showFootstepsDots = mapExperience === 'snap' && snapTab === 'footsteps';
+
   return (
-    <View style={s.root}>
-      {/* Full-Screen Dark / Interactive Snap Map Stage */}
-      <View {...mapPanResponder.panHandlers} style={[s.mapStage, { width: mapWidth, height: mapHeight }]}>
+    <View style={[s.root, mapExperience === 'pookiematch' && { backgroundColor: '#f5f2f9' }]}>
+      {/* Interactive Full-Bleed Map Stage (Bright Esri/OSM in PookieMatch Map, Dark Slate + Labels in Snap Map) */}
+      <View
+        {...mapPanResponder.panHandlers}
+        onLayout={(e) => {
+          const { width, height } = e.nativeEvent.layout;
+          if (width > 100 && height > 100) setStageSize({ width, height });
+        }}
+        style={[
+          s.mapStage,
+          { flex: 1, backgroundColor: mapExperience === 'snap' ? '#141923' : '#ebe8df' },
+        ]}
+      >
         {tileImages}
 
-        {/* Footsteps Breadcrumbs Overlay when Footsteps tab active */}
-        {activeTab === 'footsteps' &&
+        {/* PookieMatch Map Purple Radius Ring */}
+        {mapExperience === 'pookiematch' &&
+          (() => {
+            const cx = mapWidth / 2 + activeCoordsPixel.x - mapCenterPixel.x;
+            const cy = mapHeight / 2 + activeCoordsPixel.y - mapCenterPixel.y;
+            return (
+              <View
+                pointerEvents="none"
+                style={{
+                  position: 'absolute',
+                  left: cx - radiusPx,
+                  top: cy - radiusPx,
+                  width: radiusPx * 2,
+                  height: radiusPx * 2,
+                  borderRadius: radiusPx,
+                  backgroundColor: 'rgba(139, 92, 246, 0.14)',
+                  borderWidth: 2.5,
+                  borderColor: 'rgba(124, 58, 237, 0.55)',
+                  zIndex: 5,
+                }}
+              />
+            );
+          })()}
+
+        {/* Footsteps Breadcrumbs Overlay (Snap Map -> Footsteps) */}
+        {showFootstepsDots &&
           footsteps.map((step) => {
             const p = geoToWorldPixel(step.lat, step.lng, mapZoom);
             const x = mapWidth / 2 + p.x - mapCenterPixel.x;
             const y = mapHeight / 2 + p.y - mapCenterPixel.y;
-            if (x < 0 || x > mapWidth || y < 60 || y > mapHeight - 80) return null;
+            if (x < 0 || x > mapWidth || y < 90 || y > mapHeight - 60) return null;
             return <View key={step.id} style={[s.footstepDot, { left: x - 6, top: y - 6 }]} />;
           })}
 
         {/* Memory Cards Clustered on Map */}
-        {(activeTab === 'memories' || activeTab === 'vibe_drop') &&
+        {showMemoriesPins &&
           memories.map((m) => {
             const p = geoToWorldPixel(m.lat, m.lng, mapZoom);
             const x = mapWidth / 2 + p.x - mapCenterPixel.x;
             const y = mapHeight / 2 + p.y - mapCenterPixel.y;
-            if (x < 12 || x > mapWidth - 48 || y < 90 || y > mapHeight - 90) return null;
+            if (x < 10 || x > mapWidth - 48 || y < 100 || y > mapHeight - 60) return null;
             return (
               <Pressable
                 key={m.id}
                 onPress={() => setSelectedMemory(m)}
-                style={[s.memoryPinCard, { left: x - 21, top: y - 27 }]}
+                style={[
+                  s.memoryPinCard,
+                  mapExperience === 'pookiematch' && {
+                    borderColor: PM_PRIMARY,
+                    backgroundColor: '#fff',
+                  },
+                  { left: x - 21, top: y - 27 },
+                ]}
               >
                 {m.mediaDataUrl?.startsWith('data:image/') ? (
                   <Image source={{ uri: m.mediaDataUrl }} style={s.memoryPinThumb} />
@@ -934,285 +1044,465 @@ export function MapScreen({
                     {m.kind === '3d_gift' ? '🎁' : m.kind === 'voice' ? '🎙️' : m.kind === 'video' ? '🎬' : '💌'}
                   </Text>
                 )}
-                <View style={s.memoryCountBadge}>
+                <View
+                  style={[
+                    s.memoryCountBadge,
+                    mapExperience === 'pookiematch' && { backgroundColor: PM_PRIMARY },
+                  ]}
+                >
                   <Text style={s.memoryCountText}>{m.replies?.length || 1}</Text>
                 </View>
               </Pressable>
             );
           })}
 
-        {/* Vibe Drops on Map */}
-        {activeTab === 'vibe_drop' &&
+        {/* Drop Markers on Map */}
+        {showDropsPins &&
           drops.map((d) => {
             const p = geoToWorldPixel(d.lat, d.lng, mapZoom);
             const x = mapWidth / 2 + p.x - mapCenterPixel.x;
             const y = mapHeight / 2 + p.y - mapCenterPixel.y;
-            if (x < 12 || x > mapWidth - 44 || y < 90 || y > mapHeight - 90) return null;
+            if (x < 10 || x > mapWidth - 44 || y < 100 || y > mapHeight - 60) return null;
             return (
               <Pressable
                 key={d.id}
                 onPress={() => setSelectedDrop(d)}
-                style={[s.dropPin, { left: x - 20, top: y - 20 }]}
+                style={[
+                  s.dropPin,
+                  mapExperience === 'pookiematch' && {
+                    backgroundColor: '#fff',
+                    borderColor: PM_PRIMARY,
+                    borderWidth: 2.5,
+                  },
+                  { left: x - 20, top: y - 20 },
+                ]}
               >
                 <Text style={{ fontSize: 18 }}>{d.emoji || '⌚'}</Text>
               </Pressable>
             );
           })}
 
-        {/* Venue Markers in Vibe Drop / Top Visited */}
-        {(activeTab === 'vibe_drop' || activeTab === 'top_visited') &&
-          venues.slice(0, 14).map((v) => {
+        {/* Clickable Venue Markers */}
+        {showVenuePins &&
+          sortedVenuesWithDistance.slice(0, 14).map((v) => {
             if (!Number.isFinite(v.lat) || !Number.isFinite(v.lng)) return null;
             const p = geoToWorldPixel(v.lat!, v.lng!, mapZoom);
             const x = mapWidth / 2 + p.x - mapCenterPixel.x;
             const y = mapHeight / 2 + p.y - mapCenterPixel.y;
-            if (x < 12 || x > mapWidth - 60 || y < 95 || y > mapHeight - 95) return null;
+            if (x < 12 || x > mapWidth - 60 || y < 100 || y > mapHeight - 60) return null;
+            const isSel = selectedVenue?.id === v.id;
             return (
               <Pressable
                 key={v.id}
                 onPress={() => {
                   setSelectedVenue(v);
                   void recordVenueVisit(v);
-                  setActive3DVenue(v);
+                  if (mapExperience === 'snap') setActive3DVenue(v);
                 }}
-                style={[s.venueTag, { left: x - 40, top: y - 12 }]}
+                style={[
+                  s.venueTag,
+                  mapExperience === 'pookiematch' && {
+                    backgroundColor: isSel ? PM_INDIGO : '#fff',
+                    borderColor: isSel ? SNAP_YELLOW : '#e4e4e7',
+                    elevation: 4,
+                  },
+                  { left: x - 44, top: y - 14 },
+                ]}
               >
-                <Text style={s.venueTagText} numberOfLines={1}>
-                  {v.name}
+                <Text
+                  style={[
+                    s.venueTagText,
+                    mapExperience === 'pookiematch' && { color: isSel ? '#fff' : '#18181b' },
+                  ]}
+                  numberOfLines={1}
+                >
+                  📍 {v.name}
                 </Text>
               </Pressable>
             );
           })}
 
-        {/* Own 3D Bitmoji-Style Avatar at Live Location (with Me now + directional glow) */}
-        {ownLocationShared &&
-          Number.isFinite(lat) &&
-          Number.isFinite(lng) &&
+        {/* Own Live Location Marker */}
+        {(ownLocationShared || mapExperience === 'pookiematch') &&
+          Number.isFinite(activeCoords.lat) &&
+          Number.isFinite(activeCoords.lng) &&
           (() => {
-            const p = geoToWorldPixel(Number(lat), Number(lng), mapZoom);
+            const p = geoToWorldPixel(Number(activeCoords.lat), Number(activeCoords.lng), mapZoom);
             const x = mapWidth / 2 + p.x - mapCenterPixel.x;
             const y = mapHeight / 2 + p.y - mapCenterPixel.y;
-            if (x < -20 || x > mapWidth + 20 || y < 60 || y > mapHeight - 70) return null;
+            if (x < -20 || x > mapWidth + 20 || y < 80 || y > mapHeight - 40) return null;
             return (
               <Pressable
                 onPress={() => setPrivacyModalOpen(true)}
-                style={[s.avatarAnchor, { left: x - 26, top: y - 58 }]}
+                style={[s.avatarAnchor, { left: x - 26, top: y - 56 }]}
               >
-                <AvatarBadge2D config={user?.avatarConfig} variant="full" size={46} />
+                <AvatarBadge2D config={user?.avatarConfig} photo={user?.photos?.[0]} variant="full" size={44} />
                 <View style={s.meNowBadge}>
-                  <Text style={s.meNowText}>Me</Text>
-                  <Text style={s.meNowGreen}> now</Text>
+                  <Text style={s.meNowText}>{ownLocationShared ? 'Me' : 'You'}</Text>
+                  {ownLocationShared && <Text style={s.meNowGreen}> now</Text>}
                 </View>
               </Pressable>
             );
           })()}
 
-        {/* Friend Geographical Clustered 3D Avatars */}
-        {clusteredFriends.map((cluster) => {
-          const isSelected = cluster.members.some((m) => m.userId === selectedFriendId);
-          return (
-            <Pressable
-              key={cluster.lead.userId}
-              onPress={() => {
-                if (cluster.members.length > 1 && mapZoom < 16) {
-                  setMapCenter({ lat: Number(cluster.lead.lat), lng: Number(cluster.lead.lng) });
-                  setMapZoom((z) => Math.min(18, z + 2));
-                } else {
-                  focusFriendOnMap(cluster.lead);
-                }
-              }}
-              onLongPress={() => openFriendActions(cluster.lead)}
-              style={[
-                s.avatarAnchor,
-                isSelected && { transform: [{ scale: 1.12 }] },
-                { left: cluster.x - 26, top: cluster.y - 58 },
-              ]}
-            >
-              <AvatarBadge2D config={cluster.lead.avatarConfig} variant="full" size={46} />
-              <View style={[s.friendPinLabel, isSelected && { backgroundColor: SNAP_YELLOW }]}>
-                <Text style={[s.friendPinText, isSelected && { color: '#000' }]} numberOfLines={1}>
-                  {cluster.members.length > 1
-                    ? `${cluster.lead.name} & +${cluster.members.length - 1}`
-                    : `${cluster.lead.name} · ${formatAgo(cluster.lead.locationUpdatedAt)}`}
-                </Text>
-              </View>
-            </Pressable>
-          );
-        })}
+        {/* Friend Geographical Clustered Avatars (shown in Snap Map & PookieMatch People tab) */}
+        {(mapExperience === 'snap' || pmTab === 'people') &&
+          clusteredFriends.map((cluster) => {
+            const isSelected = cluster.members.some((m) => m.userId === selectedFriendId);
+            return (
+              <Pressable
+                key={cluster.lead.userId}
+                onPress={() => {
+                  if (cluster.members.length > 1 && mapZoom < 16) {
+                    setMapCenter({ lat: Number(cluster.lead.lat), lng: Number(cluster.lead.lng) });
+                    setMapZoom((z) => Math.min(18, z + 2));
+                  } else {
+                    focusFriendOnMap(cluster.lead);
+                  }
+                }}
+                onLongPress={() => openFriendActions(cluster.lead)}
+                style={[
+                  s.avatarAnchor,
+                  isSelected && { transform: [{ scale: 1.12 }] },
+                  { left: cluster.x - 26, top: cluster.y - 58 },
+                ]}
+              >
+                <AvatarBadge2D config={cluster.lead.avatarConfig} photo={cluster.lead.photo} variant="full" size={46} />
+                <View style={[s.friendPinLabel, isSelected && { backgroundColor: SNAP_YELLOW }]}>
+                  <Text style={[s.friendPinText, isSelected && { color: '#000' }]} numberOfLines={1}>
+                    {cluster.members.length > 1
+                      ? `${cluster.lead.name} & +${cluster.members.length - 1}`
+                      : `${cluster.lead.name} · ${formatAgo(cluster.lead.locationUpdatedAt)}`}
+                  </Text>
+                </View>
+              </Pressable>
+            );
+          })}
 
-        {/* TOP NAVIGATION LAYER (City + Weather + Profile Avatar + Filter Pills) */}
-        <View style={[s.topHud, { paddingTop: 10 }]}>
+        {/* SAFE-AREA TOP HUD (Status bar overlap completely fixed) */}
+        <View style={[s.topHud, { paddingTop: Math.max(insets.top + 8, 40) }]}>
+          {/* Dual Map Switcher Row + Location Pill */}
           <View style={s.topHeaderRow}>
             <Pressable onPress={onOpenAvatarStudio} style={s.topAvatarBtn} accessibilityLabel="My 3D Avatar">
-              <AvatarBadge2D config={user?.avatarConfig} photo={user?.photos?.[0]} size={38} />
+              <AvatarBadge2D config={user?.avatarConfig} photo={user?.photos?.[0]} size={36} />
             </Pressable>
 
-            <View style={{ flex: 1, alignItems: 'flex-end', paddingRight: 8 }}>
-              <Text style={s.cityHeadline} numberOfLines={1}>
-                {dynamicLocationHeader}
-              </Text>
-              <View style={s.weatherRow}>
-                <Ionicons name={placeContext.isDay === false ? 'moon' : 'sunny'} size={12} color={SNAP_YELLOW} />
-                <Text style={s.weatherText}>
-                  {placeContext.tempC != null ? `${placeContext.tempC} °C` : 'Live Weather'}
+            <View
+              style={[
+                s.modeSwitcher,
+                mapExperience === 'pookiematch'
+                  ? { backgroundColor: 'rgba(255,255,255,0.95)', borderColor: '#e4e4e7' }
+                  : { backgroundColor: 'rgba(24,24,27,0.92)', borderColor: 'rgba(255,255,255,0.16)' },
+              ]}
+            >
+              <Pressable
+                onPress={() => {
+                  playTone('click');
+                  setMapExperience('pookiematch');
+                }}
+                style={[
+                  s.modeBtn,
+                  mapExperience === 'pookiematch' && { backgroundColor: PM_PRIMARY },
+                ]}
+              >
+                <Text
+                  style={[
+                    s.modeBtnText,
+                    { color: mapExperience === 'pookiematch' ? '#fff' : '#a1a1aa' },
+                  ]}
+                >
+                  PookieMatch
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  playTone('click');
+                  setMapExperience('snap');
+                }}
+                style={[
+                  s.modeBtn,
+                  mapExperience === 'snap' && { backgroundColor: SNAP_YELLOW },
+                ]}
+              >
+                <Text
+                  style={[
+                    s.modeBtnText,
+                    { color: mapExperience === 'snap' ? '#000' : mapExperience === 'pookiematch' ? '#18181b' : '#fff' },
+                  ]}
+                >
+                  Snap Map
+                </Text>
+              </Pressable>
+            </View>
+
+            <View style={{ alignItems: 'flex-end' }}>
+              <View
+                style={[
+                  s.cityBadgePill,
+                  mapExperience === 'pookiematch'
+                    ? { backgroundColor: 'rgba(255,255,255,0.95)' }
+                    : { backgroundColor: 'rgba(24,24,27,0.9)' },
+                ]}
+              >
+                <Ionicons
+                  name={placeContext.isDay === false ? 'moon' : 'sunny'}
+                  size={12}
+                  color={mapExperience === 'pookiematch' ? '#f59e0b' : SNAP_YELLOW}
+                />
+                <Text
+                  style={{
+                    color: mapExperience === 'pookiematch' ? '#18181b' : '#fff',
+                    fontSize: 11,
+                    fontWeight: '800',
+                    maxWidth: 96,
+                  }}
+                  numberOfLines={1}
+                >
+                  {dynamicLocationHeader}
+                  {placeContext.tempC != null ? ` · ${placeContext.tempC}°` : ''}
                 </Text>
               </View>
             </View>
-
-            <Pressable onPress={() => setClosetModalOpen(true)} style={s.storyRingBtn}>
-              <Text style={{ fontSize: 12, fontWeight: '900', color: SNAP_YELLOW }}>
-                🪙 {user?.points ?? 0}
-              </Text>
-            </Pressable>
           </View>
 
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pillStrip}>
-            {(
-              [
-                { id: 'memories', label: 'Memories', icon: 'images-outline' },
-                { id: 'top_visited', label: 'Top visited', icon: 'trophy-outline' },
-                { id: 'footsteps', label: 'Footsteps', icon: 'footsteps-outline' },
-                { id: 'vibe_drop', label: 'Vibe Drop', icon: 'sparkles-outline' },
-              ] as const
-            ).map((t) => {
-              const active = activeTab === t.id;
-              return (
+          {/* POOKIEMATCH MAP TOP TABS & FILTER STRIP (VIDEO 2) */}
+          {mapExperience === 'pookiematch' ? (
+            <>
+              <View style={s.pmSegmentContainer}>
+                {(
+                  [
+                    { id: 'video_drop', label: 'Video Drop', icon: 'map-outline' },
+                    { id: 'memories', label: 'Memories', icon: 'mail-outline' },
+                    { id: 'people', label: 'People', icon: 'people-outline' },
+                  ] as const
+                ).map((t) => {
+                  const active = pmTab === t.id;
+                  return (
+                    <Pressable
+                      key={t.id}
+                      onPress={() => {
+                        playTone('click');
+                        setPmTab(t.id);
+                      }}
+                      style={[s.pmSegmentTab, active && s.pmSegmentTabActive]}
+                    >
+                      <Ionicons name={t.icon} size={15} color="#18181b" />
+                      <Text style={[s.pmSegmentText, active && { fontWeight: '900' }]}>{t.label}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pillStrip}>
                 <Pressable
-                  key={t.id}
                   onPress={() => {
-                    playTone('click');
-                    setActiveTab(t.id);
+                    setClosetError('');
+                    setClosetModalOpen(true);
                   }}
-                  style={[s.darkPill, active && s.darkPillActive]}
+                  style={s.pmSparkleBtn}
+                  accessibilityLabel="Open Item Closet"
                 >
-                  <Ionicons name={t.icon} size={13} color={active ? '#000' : '#fff'} />
-                  <Text style={[s.darkPillText, active && { color: '#000', fontWeight: '900' }]}>
-                    {t.label}
+                  <Ionicons name="sparkles" size={16} color="#18181b" />
+                </Pressable>
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'us_two', label: 'Us two' },
+                    { id: 'matches', label: 'Matches' },
+                    { id: 'mine', label: 'Mine' },
+                  ] as const
+                ).map((f) => {
+                  const active = filter === f.id;
+                  return (
+                    <Pressable
+                      key={f.id}
+                      onPress={() => setFilter(f.id)}
+                      style={[s.lightFilterPill, active && s.lightFilterPillActive]}
+                    >
+                      <Text style={s.lightFilterText}>{f.label}</Text>
+                    </Pressable>
+                  );
+                })}
+                <Pressable
+                  onPress={() => {
+                    setClosetError('');
+                    setClosetModalOpen(true);
+                  }}
+                  style={s.pmPointsPill}
+                >
+                  <View style={s.pmPointsHeart}>
+                    <Ionicons name="heart" size={12} color="#18181b" />
+                  </View>
+                  <Text style={{ fontWeight: '900', fontSize: 13, color: '#18181b' }}>
+                    {user?.points ?? 0}
                   </Text>
                 </Pressable>
-              );
-            })}
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'us_two', label: 'Us two' },
-                { id: 'matches', label: 'Matches' },
-                { id: 'mine', label: 'Mine' },
-              ] as const
-            ).map((f) => {
-              const active = filter === f.id;
-              return (
-                <Pressable
-                  key={f.id}
-                  onPress={() => setFilter(f.id)}
-                  style={[s.darkPill, active && { borderColor: SNAP_YELLOW, borderWidth: 1.5 }]}
-                >
-                  <Text style={[s.darkPillText, active && { color: SNAP_YELLOW }]}>{f.label}</Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
+              </ScrollView>
+            </>
+          ) : (
+            /* SNAP MAP TOP PILLS (VIDEO 3) */
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pillStrip}>
+              {(
+                [
+                  { id: 'memories', label: 'Memories', icon: 'images-outline' },
+                  { id: 'top_visited', label: 'Top visited', icon: 'trophy-outline' },
+                  { id: 'footsteps', label: 'Footsteps', icon: 'footsteps-outline' },
+                ] as const
+              ).map((t) => {
+                const active = snapTab === t.id;
+                return (
+                  <Pressable
+                    key={t.id}
+                    onPress={() => {
+                      playTone('click');
+                      setSnapTab(t.id);
+                    }}
+                    style={[s.darkPill, active && s.darkPillActive]}
+                  >
+                    <Ionicons name={t.icon} size={13} color={active ? '#000' : '#fff'} />
+                    <Text style={[s.darkPillText, active && { color: '#000', fontWeight: '900' }]}>
+                      {t.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'us_two', label: 'Us two' },
+                  { id: 'matches', label: 'Matches' },
+                  { id: 'mine', label: 'Mine' },
+                ] as const
+              ).map((f) => {
+                const active = filter === f.id;
+                return (
+                  <Pressable
+                    key={f.id}
+                    onPress={() => setFilter(f.id)}
+                    style={[s.darkPill, active && { borderColor: SNAP_YELLOW, borderWidth: 1.5 }]}
+                  >
+                    <Text style={[s.darkPillText, active && { color: SNAP_YELLOW }]}>{f.label}</Text>
+                  </Pressable>
+                );
+              })}
+              <Pressable onPress={() => setClosetModalOpen(true)} style={s.darkPill}>
+                <Text style={{ color: SNAP_YELLOW, fontSize: 12, fontWeight: '900' }}>
+                  🪙 {user?.points ?? 0}
+                </Text>
+              </Pressable>
+            </ScrollView>
+          )}
         </View>
 
-        {/* Left-Bottom Explored Pill + Action Button */}
-        <View style={s.leftFloatingCol}>
-          <Pressable
-            onPress={() => setActiveTab('footsteps')}
-            style={s.exploredBadge}
-          >
-            <Ionicons name="footsteps" size={12} color="#fff" />
-            <Text style={s.exploredText}>{exploredPercent}% explored</Text>
-          </Pressable>
-        </View>
+        {/* Left-Bottom Explored Badge (Snap Map Footsteps) */}
+        {mapExperience === 'snap' && (
+          <View style={s.leftFloatingCol}>
+            <Pressable onPress={() => setSnapTab('footsteps')} style={s.exploredBadge}>
+              <Ionicons name="footsteps" size={12} color="#fff" />
+              <Text style={s.exploredText}>{exploredPercent}% explored</Text>
+            </Pressable>
+          </View>
+        )}
 
         {/* Right-Side Floating Controls */}
-        <View style={s.rightControls}>
-          <Pressable onPress={() => setSearchModalOpen(true)} style={s.rightCircleBtn} accessibilityLabel="Search">
-            <Ionicons name="search" size={18} color="#fff" />
+        <View style={[s.rightControls, mapExperience === 'pookiematch' && { bottom: 16 }]}>
+          <Pressable
+            onPress={() => setSearchModalOpen(true)}
+            style={mapExperience === 'pookiematch' ? s.lightCircleBtn : s.rightCircleBtn}
+            accessibilityLabel="Search"
+          >
+            <Ionicons name="search" size={18} color={mapExperience === 'pookiematch' ? '#18181b' : '#fff'} />
           </Pressable>
           <Pressable
             onPress={() => setPrivacyModalOpen(true)}
-            style={[s.rightCircleBtn, !ownLocationShared && { borderColor: '#38bdf8', borderWidth: 1.5 }]}
+            style={[
+              mapExperience === 'pookiematch' ? s.lightCircleBtn : s.rightCircleBtn,
+              !ownLocationShared && { borderColor: '#38bdf8', borderWidth: 1.5 },
+            ]}
             accessibilityLabel="Ghost Mode and Privacy"
           >
-            <Ionicons name={ownLocationShared ? 'eye' : 'eye-off'} size={18} color={ownLocationShared ? SNAP_YELLOW : '#38bdf8'} />
+            <Ionicons
+              name={ownLocationShared ? 'eye' : 'eye-off'}
+              size={18}
+              color={ownLocationShared ? (mapExperience === 'pookiematch' ? PM_PRIMARY : SNAP_YELLOW) : '#38bdf8'}
+            />
           </Pressable>
           <Pressable
             onPress={() => setMapZoom((z) => Math.min(18, z + 1))}
-            style={s.rightCircleBtn}
+            style={mapExperience === 'pookiematch' ? s.lightCircleBtn : s.rightCircleBtn}
             accessibilityLabel="Zoom in"
           >
-            <Text style={s.rightZoomText}>+</Text>
+            <Text style={[s.rightZoomText, mapExperience === 'pookiematch' && { color: '#18181b' }]}>+</Text>
           </Pressable>
           <Pressable
             onPress={() => setMapZoom((z) => Math.max(2, z - 1))}
-            style={s.rightCircleBtn}
+            style={mapExperience === 'pookiematch' ? s.lightCircleBtn : s.rightCircleBtn}
             accessibilityLabel="Zoom out"
           >
-            <Text style={s.rightZoomText}>−</Text>
+            <Text style={[s.rightZoomText, mapExperience === 'pookiematch' && { color: '#18181b' }]}>−</Text>
           </Pressable>
-          <Pressable
-            onPress={() => setMapTheme((t) => (t === 'dark' ? 'bright' : 'dark'))}
-            style={s.rightCircleBtn}
-            accessibilityLabel="Toggle map theme"
-          >
-            <Ionicons name={mapTheme === 'dark' ? 'globe-outline' : 'moon-outline'} size={18} color="#fff" />
-          </Pressable>
-          <Pressable
-            onPress={() => {
-              setMapZoom(13);
-              setMapCenter(activeCoords);
-              showToast('Compass reset');
-            }}
-            style={s.rightCircleBtn}
-            accessibilityLabel="Reset orientation"
-          >
-            <Ionicons name="compass-outline" size={19} color="#fff" />
-          </Pressable>
+          {mapExperience === 'snap' && (
+            <Pressable
+              onPress={() => {
+                setMapZoom(13);
+                setMapCenter(activeCoords);
+                showToast('Compass reset');
+              }}
+              style={s.rightCircleBtn}
+              accessibilityLabel="Reset orientation"
+            >
+              <Ionicons name="compass-outline" size={19} color="#fff" />
+            </Pressable>
+          )}
           <Pressable
             onPress={recenterToUser}
-            style={[s.rightCircleBtn, { backgroundColor: SNAP_YELLOW }]}
+            style={[
+              mapExperience === 'pookiematch' ? s.lightCircleBtn : s.rightCircleBtn,
+              mapExperience === 'snap' && { backgroundColor: SNAP_YELLOW },
+            ]}
             accessibilityLabel="Current location"
           >
             {locationBusy ? (
               <ActivityIndicator size="small" color="#000" />
             ) : (
-              <Ionicons name="navigate" size={18} color="#000" />
+              <Ionicons name="navigate" size={18} color={mapExperience === 'pookiematch' ? '#18181b' : '#000'} />
             )}
           </Pressable>
         </View>
 
-        {/* Bottom Horizontally Scrollable Friends Carousel (Synchronized with Map) */}
-        <View style={s.carouselContainer}>
-          <Pressable onPress={() => setSearchModalOpen(true)} style={s.carouselSearchBtn}>
-            <Ionicons name="people" size={17} color="#fff" />
-          </Pressable>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.carouselList}>
-            {friends.map((f) => {
-              const isSelected = selectedFriendId === f.userId;
-              return (
-                <Pressable
-                  key={f.userId}
-                  onPress={() => focusFriendOnMap(f)}
-                  onLongPress={() => openFriendActions(f)}
-                  style={s.carouselItem}
-                >
-                  <View style={[isSelected && s.carouselSelectedRing]}>
-                    <AvatarBadge2D
-                      config={f.avatarConfig}
-                      photo={f.photo}
-                      size={46}
-                      online={Boolean(f.online)}
-                    />
-                  </View>
-                  <Text style={s.carouselName} numberOfLines={1}>
-                    {f.name}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
+        {/* Bottom Horizontally Scrollable Friends Carousel (Snap Map VIDEO 3) */}
+        {mapExperience === 'snap' && (
+          <View style={s.carouselContainer}>
+            <Pressable onPress={() => setSearchModalOpen(true)} style={s.carouselSearchBtn}>
+              <Ionicons name="people" size={17} color="#fff" />
+            </Pressable>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.carouselList}>
+              {friends.map((f) => {
+                const isSelected = selectedFriendId === f.userId;
+                return (
+                  <Pressable
+                    key={f.userId}
+                    onPress={() => focusFriendOnMap(f)}
+                    onLongPress={() => openFriendActions(f)}
+                    style={s.carouselItem}
+                  >
+                    <View style={[isSelected && s.carouselSelectedRing]}>
+                      <AvatarBadge2D
+                        config={f.avatarConfig}
+                        photo={f.photo}
+                        size={46}
+                        online={Boolean(f.online)}
+                      />
+                    </View>
+                    <Text style={s.carouselName} numberOfLines={1}>
+                      {f.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        )}
       </View>
 
       {mapTileError && (
@@ -1239,132 +1529,284 @@ export function MapScreen({
       )}
       {!!error && <Text style={s.errorText}>{error}</Text>}
 
-      {/* Bottom Dark Snap Drawer: Ghost Mode + Change Outfit + Active Filter Actions */}
-      <View style={s.bottomDrawer}>
-        <View style={s.drawerHeader}>
-          <Pressable onPress={() => setPrivacyModalOpen(true)} style={s.ghostQuickPill}>
-            <Ionicons name={ownLocationShared ? 'radio' : 'eye-off'} size={15} color={ownLocationShared ? '#22c55e' : '#38bdf8'} />
-            <Text style={s.ghostQuickText}>
-              {ownLocationShared ? 'Live On' : 'Ghost Mode'}
-            </Text>
-          </Pressable>
+      {/* CONTEXTUAL BOTTOM SHEET — POOKIEMATCH MAP (VIDEO 2) vs SNAP MAP (VIDEO 3) */}
+      {mapExperience === 'pookiematch' ? (
+        <View style={s.pmBottomSheet}>
+          {pmTab === 'memories' && (
+            <>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                <View style={s.pmIconTile}>
+                  <Ionicons name="mail-outline" size={20} color="#18181b" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.pmSheetTitle}>
+                    {memories.length === 0
+                      ? '0 memories around you'
+                      : `${memories.length} memor${memories.length === 1 ? 'y' : 'ies'} around you`}
+                  </Text>
+                  <Text style={s.pmSheetSub}>
+                    Leave something here for a match. They find it when they walk by.
+                  </Text>
+                </View>
+                {memories.length > 0 && (
+                  <Pressable onPress={() => setMemoriesListOpen(true)} style={s.pmListBtn}>
+                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#18181b' }}>See as a list</Text>
+                  </Pressable>
+                )}
+              </View>
 
-          {activeTab === 'memories' && (
-            <Pressable
-              onPress={() => {
-                setMemModalError('');
-                setLeaveModalOpen(true);
-              }}
-              style={s.yellowActionBtn}
-            >
-              <Ionicons name="add" size={16} color="#000" />
-              <Text style={s.yellowActionText}>Leave a memory ({memories.length})</Text>
-            </Pressable>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <Text style={{ color: '#52525b', fontSize: 12, fontWeight: '700', marginRight: 2 }}>
+                  Nearby within:
+                </Text>
+                {[1, 2, 4, 8].map((km) => (
+                  <Pressable
+                    key={km}
+                    onPress={() => setRadiusKm(km)}
+                    style={[s.pmRadiusChip, radiusKm === km && s.pmRadiusChipActive]}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: '800', color: '#18181b' }}>{km} km</Text>
+                  </Pressable>
+                ))}
+                <Pressable onPress={() => setMemoriesListOpen(true)} style={{ marginLeft: 'auto' }}>
+                  <Text style={{ fontSize: 12, fontWeight: '800', color: PM_INDIGO }}>See list →</Text>
+                </Pressable>
+              </View>
+
+              <Pressable
+                onPress={() => {
+                  setMemModalError('');
+                  setLeaveModalOpen(true);
+                }}
+                style={s.pmPrimaryYellowBtn}
+              >
+                <Ionicons name="add" size={18} color="#18181b" />
+                <Text style={s.pmPrimaryYellowText}>Leave a memory</Text>
+              </Pressable>
+            </>
           )}
 
-          {activeTab === 'vibe_drop' && (
-            <Pressable
-              onPress={() => {
-                if (selectedVenue || venues[0]) setActive3DVenue(selectedVenue || venues[0]);
-                else {
-                  setClosetError('');
-                  setClosetModalOpen(true);
-                }
-              }}
-              style={s.yellowActionBtn}
-            >
-              <Ionicons name="cube" size={15} color="#000" />
-              <Text style={s.yellowActionText}>3D Venue Hunt</Text>
-            </Pressable>
-          )}
+          {pmTab === 'video_drop' && (
+            <>
+              <View style={s.rowBetween}>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.pmSheetTitle}>
+                    {featuredVenue ? featuredVenue.name : 'Nearby Public Venues'}
+                  </Text>
+                  <Text style={s.pmSheetSub} numberOfLines={1}>
+                    {featuredVenue
+                      ? `${formatDistanceLabel(featuredVenue.calcDist)} away · ${
+                          featuredVenue.category || 'Public hangout'
+                        }`
+                      : 'Tap a venue pin or drop an item anywhere nearby'}
+                  </Text>
+                </View>
+                <Pressable onPress={() => setPlacePickerOpen(true)} style={s.pmSecondaryDarkBtn}>
+                  <Ionicons name="add" size={15} color="#fff" />
+                  <Text style={{ color: '#fff', fontSize: 12, fontWeight: '800' }}>Drop</Text>
+                </Pressable>
+              </View>
 
-          {activeTab === 'footsteps' && (
-            <Pressable onPress={() => setSheetExpanded((e) => !e)} style={s.yellowActionBtn}>
-              <Ionicons name="footsteps" size={15} color="#000" />
-              <Text style={s.yellowActionText}>Footsteps ({footsteps.length})</Text>
-            </Pressable>
-          )}
-
-          {activeTab === 'top_visited' && (
-            <Pressable onPress={() => setSheetExpanded((e) => !e)} style={s.yellowActionBtn}>
-              <Ionicons name="trophy" size={15} color="#000" />
-              <Text style={s.yellowActionText}>Top Visited ({visits.length})</Text>
-            </Pressable>
-          )}
-
-          {onOpenAvatarStudio && (
-            <Pressable onPress={onOpenAvatarStudio} style={s.outfitBtn}>
-              <Ionicons name="shirt-outline" size={14} color="#fff" />
-              <Text style={s.outfitBtnText}>Outfit</Text>
-            </Pressable>
-          )}
-        </View>
-
-        {sheetExpanded && (
-          <View style={s.expandedPanel}>
-            {activeTab === 'footsteps' && (
-              <>
-                <View style={s.rowBetween}>
-                  <Text style={s.panelTitle}>Footsteps History · {exploredPercent}% explored</Text>
-                  <Pressable onPress={() => void clearHistory('footsteps')}>
-                    <Text style={{ color: '#f87171', fontSize: 12, fontWeight: '700' }}>Clear History</Text>
+              {featuredVenue && (
+                <View style={s.indigoVenueCard}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: '#fff', fontSize: 13.5, fontWeight: '900' }}>
+                      {featuredDrop
+                        ? `${featuredDrop.emoji || '⌚'} Someone hid ${featuredDrop.itemName} here`
+                        : `3D Treasure Room at ${featuredVenue.name}`}
+                    </Text>
+                    <Text style={{ color: 'rgba(255,255,255,0.8)', fontSize: 11.5, marginTop: 2 }}>
+                      {featuredDrop?.note || 'Step inside the interactive 3D venue room to explore & collect.'}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => setActive3DVenue(featuredVenue)}
+                    style={s.magentaHuntBtn}
+                  >
+                    <Ionicons name="search" size={14} color="#fff" />
+                    <Text style={{ color: '#fff', fontSize: 12, fontWeight: '900' }}>Go inside &amp; hunt</Text>
                   </Pressable>
                 </View>
-                <View style={s.rowGap}>
-                  {(['today', 'week', 'all'] as const).map((r) => (
+              )}
+
+              <View style={s.rowGap}>
+                <Pressable
+                  onPress={() => setPlacePickerOpen(true)}
+                  style={[s.pmPrimaryYellowBtn, { flex: 1, paddingVertical: 11 }]}
+                >
+                  <Ionicons name="location-outline" size={16} color="#18181b" />
+                  <Text style={s.pmPrimaryYellowText}>Where? Pick Venue</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    setMemKind('video');
+                    setMemModalError('');
+                    setLeaveModalOpen(true);
+                    void pickMemoryMedia('video', false);
+                  }}
+                  style={s.pmVideoDropBtn}
+                >
+                  <Ionicons name="videocam" size={16} color="#fff" />
+                  <Text style={{ color: '#fff', fontSize: 12.5, fontWeight: '800' }}>Video Drop</Text>
+                </Pressable>
+              </View>
+            </>
+          )}
+
+          {pmTab === 'people' && (
+            <>
+              <View style={s.rowBetween}>
+                <Text style={s.pmSheetTitle}>People Nearby ({friends.length})</Text>
+                <Pressable onPress={() => setPrivacyModalOpen(true)} style={s.pmListBtn}>
+                  <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#18181b' }}>
+                    {ownLocationShared ? 'Live On' : 'Ghost Mode'}
+                  </Text>
+                </Pressable>
+              </View>
+              {friends.length === 0 ? (
+                <Text style={s.pmSheetSub}>
+                  No matches sharing nearby yet. Enable Live Location or swipe in Discover to connect!
+                </Text>
+              ) : (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10 }}>
+                  {friends.map((f) => (
                     <Pressable
-                      key={r}
-                      onPress={() => setFootstepsRange(r)}
-                      style={[s.miniChip, footstepsRange === r && { backgroundColor: SNAP_YELLOW }]}
+                      key={f.userId}
+                      onPress={() => focusFriendOnMap(f)}
+                      style={s.pmPersonCard}
                     >
-                      <Text style={[s.miniChipText, footstepsRange === r && { color: '#000' }]}>
-                        {r === 'today' ? 'Today' : r === 'week' ? '7 Days' : 'All'}
-                      </Text>
+                      <AvatarBadge2D config={f.avatarConfig} photo={f.photo} size={42} online={Boolean(f.online)} />
+                      <View style={{ maxWidth: 115 }}>
+                        <Text style={{ fontWeight: '800', fontSize: 12.5, color: '#18181b' }} numberOfLines={1}>
+                          {f.name}, {f.age}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: '#52525b' }} numberOfLines={1}>
+                          {f.locationShared && f.lat != null
+                            ? `${formatDistanceLabel(haversineKm(activeCoords.lat, activeCoords.lng, f.lat, f.lng))} away`
+                            : f.online
+                            ? 'Online · Hidden'
+                            : `Seen ${formatAgo(f.lastSeenAt)}`}
+                        </Text>
+                      </View>
                     </Pressable>
                   ))}
-                  <Pressable
-                    onPress={() => void updatePrivacyPrefs({ footstepsEnabled: !footstepsEnabled })}
-                    style={[s.miniChip, { marginLeft: 'auto' }]}
-                  >
-                    <Text style={s.miniChipText}>
-                      {footstepsEnabled ? 'Tracking ON' : 'Tracking OFF'}
-                    </Text>
-                  </Pressable>
-                </View>
-              </>
+                </ScrollView>
+              )}
+            </>
+          )}
+        </View>
+      ) : (
+        /* Bottom Dark Snap Drawer: Ghost Mode + Action + Outfit */
+        <View style={s.bottomDrawer}>
+          <View style={s.drawerHeader}>
+            <Pressable onPress={() => setPrivacyModalOpen(true)} style={s.ghostQuickPill}>
+              <Ionicons name={ownLocationShared ? 'radio' : 'eye-off'} size={15} color={ownLocationShared ? '#22c55e' : '#38bdf8'} />
+              <Text style={s.ghostQuickText}>
+                {ownLocationShared ? 'Live On' : 'Ghost Mode'}
+              </Text>
+            </Pressable>
+
+            {snapTab === 'memories' && (
+              <Pressable
+                onPress={() => {
+                  setMemModalError('');
+                  setLeaveModalOpen(true);
+                }}
+                style={s.yellowActionBtn}
+              >
+                <Ionicons name="add" size={16} color="#000" />
+                <Text style={s.yellowActionText}>Leave a memory ({memories.length})</Text>
+              </Pressable>
             )}
 
-            {activeTab === 'top_visited' && (
-              <>
-                <View style={s.rowBetween}>
-                  <Text style={s.panelTitle}>Top Visited Places</Text>
-                  {visits.length > 0 && (
-                    <Pressable onPress={() => void clearHistory('visits')}>
-                      <Text style={{ color: '#f87171', fontSize: 12, fontWeight: '700' }}>Clear</Text>
-                    </Pressable>
-                  )}
-                </View>
-                {visits.length === 0 ? (
-                  <Text style={{ color: '#a1a1aa', fontSize: 12 }}>
-                    Tap a venue on the map to visit and build real Top Visited history.
-                  </Text>
-                ) : (
-                  visits.slice(0, 5).map((v) => (
-                    <View key={v.id} style={s.rowBetween}>
-                      <Text style={{ color: '#fff', fontSize: 12.5, fontWeight: '700' }}>
-                        📍 {v.venueName}
-                      </Text>
-                      <Text style={{ color: SNAP_YELLOW, fontSize: 11.5, fontWeight: '800' }}>
-                        {v.visitCount}x
-                      </Text>
-                    </View>
-                  ))
-                )}
-              </>
+            {snapTab === 'footsteps' && (
+              <Pressable onPress={() => setSheetExpanded((e) => !e)} style={s.yellowActionBtn}>
+                <Ionicons name="footsteps" size={15} color="#000" />
+                <Text style={s.yellowActionText}>Footsteps ({footsteps.length})</Text>
+              </Pressable>
+            )}
+
+            {snapTab === 'top_visited' && (
+              <Pressable onPress={() => setSheetExpanded((e) => !e)} style={s.yellowActionBtn}>
+                <Ionicons name="trophy" size={15} color="#000" />
+                <Text style={s.yellowActionText}>Top Visited ({visits.length})</Text>
+              </Pressable>
+            )}
+
+            {onOpenAvatarStudio && (
+              <Pressable onPress={onOpenAvatarStudio} style={s.outfitBtn}>
+                <Ionicons name="shirt-outline" size={14} color="#fff" />
+                <Text style={s.outfitBtnText}>Outfit</Text>
+              </Pressable>
             )}
           </View>
-        )}
-      </View>
+
+          {sheetExpanded && (
+            <View style={s.expandedPanel}>
+              {snapTab === 'footsteps' && (
+                <>
+                  <View style={s.rowBetween}>
+                    <Text style={s.panelTitle}>Footsteps History · {exploredPercent}% explored</Text>
+                    <Pressable onPress={() => void clearHistory('footsteps')}>
+                      <Text style={{ color: '#f87171', fontSize: 12, fontWeight: '700' }}>Clear History</Text>
+                    </Pressable>
+                  </View>
+                  <View style={s.rowGap}>
+                    {(['today', 'week', 'all'] as const).map((r) => (
+                      <Pressable
+                        key={r}
+                        onPress={() => setFootstepsRange(r)}
+                        style={[s.miniChip, footstepsRange === r && { backgroundColor: SNAP_YELLOW }]}
+                      >
+                        <Text style={[s.miniChipText, footstepsRange === r && { color: '#000' }]}>
+                          {r === 'today' ? 'Today' : r === 'week' ? '7 Days' : 'All'}
+                        </Text>
+                      </Pressable>
+                    ))}
+                    <Pressable
+                      onPress={() => void updatePrivacyPrefs({ footstepsEnabled: !footstepsEnabled })}
+                      style={[s.miniChip, { marginLeft: 'auto' }]}
+                    >
+                      <Text style={s.miniChipText}>
+                        {footstepsEnabled ? 'Tracking ON' : 'Tracking OFF'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </>
+              )}
+
+              {snapTab === 'top_visited' && (
+                <>
+                  <View style={s.rowBetween}>
+                    <Text style={s.panelTitle}>Top Visited Places</Text>
+                    {visits.length > 0 && (
+                      <Pressable onPress={() => void clearHistory('visits')}>
+                        <Text style={{ color: '#f87171', fontSize: 12, fontWeight: '700' }}>Clear</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                  {visits.length === 0 ? (
+                    <Text style={{ color: '#a1a1aa', fontSize: 12 }}>
+                      Tap a venue on the map to visit and build real Top Visited history.
+                    </Text>
+                  ) : (
+                    visits.slice(0, 5).map((v) => (
+                      <View key={v.id} style={s.rowBetween}>
+                        <Text style={{ color: '#fff', fontSize: 12.5, fontWeight: '700' }}>
+                          📍 {v.venueName}
+                        </Text>
+                        <Text style={{ color: SNAP_YELLOW, fontSize: 11.5, fontWeight: '800' }}>
+                          {v.visitCount}x
+                        </Text>
+                      </View>
+                    ))
+                  )}
+                </>
+              )}
+            </View>
+          )}
+        </View>
+      )}
 
       {/* FRIEND PREVIEW MODAL */}
       <Modal visible={Boolean(friendPreview)} transparent animationType="fade" onRequestClose={() => setFriendPreview(null)}>
@@ -1931,6 +2373,142 @@ export function MapScreen({
         </View>
       </Modal>
 
+      {/* "WHERE?" PLACE PICKER MODAL (Video 2 Flow) */}
+      <Modal visible={placePickerOpen} animationType="slide" onRequestClose={() => setPlacePickerOpen(false)}>
+        <View
+          style={[
+            s.lightModalPage,
+            { flex: 1, paddingTop: Math.max(24, insets.top + 14), paddingBottom: Math.max(24, insets.bottom + 14) },
+          ]}
+        >
+          <View style={s.rowBetween}>
+            <Pressable onPress={() => setPlacePickerOpen(false)} style={s.lightCloseBtn}>
+              <Ionicons name="close" size={20} color="#000" />
+            </Pressable>
+            <View style={{ alignItems: 'center' }}>
+              <Text style={{ fontSize: 19, fontWeight: '900', color: '#000' }}>Where?</Text>
+              <Text style={{ fontSize: 12, color: '#52525b' }}>Pick a public place nearby</Text>
+            </View>
+            <View style={{ width: 38 }} />
+          </View>
+
+          <ScrollView style={{ marginTop: 12 }} contentContainerStyle={{ gap: 10 }}>
+            <Pressable
+              onPress={() => {
+                setSelectedVenue(null);
+                setPlacePickerOpen(false);
+                setClosetError('');
+                setClosetModalOpen(true);
+              }}
+              style={s.pmPlaceRow}
+            >
+              <View style={[s.pmPlaceIcon, { backgroundColor: '#fef9c3' }]}>
+                <Ionicons name="locate" size={18} color="#18181b" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontWeight: '900', color: '#000', fontSize: 14 }}>Drop right here</Text>
+                <Text style={{ color: '#52525b', fontSize: 12 }}>Use my current map coordinates</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color="#52525b" />
+            </Pressable>
+
+            {sortedVenuesWithDistance.map((v) => (
+              <Pressable
+                key={v.id}
+                onPress={() => {
+                  setSelectedVenue(v);
+                  if (v.lat != null && v.lng != null) setMapCenter({ lat: v.lat, lng: v.lng });
+                  setPlacePickerOpen(false);
+                  setClosetError('');
+                  setClosetModalOpen(true);
+                }}
+                style={s.pmPlaceRow}
+              >
+                <View style={s.pmPlaceIcon}>
+                  <Ionicons name="storefront-outline" size={18} color="#18181b" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontWeight: '800', color: '#000', fontSize: 14 }}>{v.name}</Text>
+                  <Text style={{ color: '#52525b', fontSize: 12 }}>
+                    {formatDistanceLabel(v.calcDist)} · {v.category || 'Venue'}
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={18} color="#52525b" />
+              </Pressable>
+            ))}
+          </ScrollView>
+        </View>
+      </Modal>
+
+      {/* NEARBY MEMORIES LIST MODAL ("See as a list" in Video 2) */}
+      <Modal visible={memoriesListOpen} animationType="slide" onRequestClose={() => setMemoriesListOpen(false)}>
+        <View
+          style={[
+            s.lightModalPage,
+            { flex: 1, paddingTop: Math.max(24, insets.top + 14), paddingBottom: Math.max(24, insets.bottom + 14) },
+          ]}
+        >
+          <View style={s.rowBetween}>
+            <Pressable onPress={() => setMemoriesListOpen(false)} style={s.lightCloseBtn}>
+              <Ionicons name="close" size={20} color="#000" />
+            </Pressable>
+            <Text style={{ fontSize: 18, fontWeight: '900', color: '#000' }}>
+              Nearby Memories ({memories.length})
+            </Text>
+            <View style={{ width: 38 }} />
+          </View>
+
+          <ScrollView style={{ marginTop: 12 }} contentContainerStyle={{ gap: 10 }}>
+            {memories.length === 0 ? (
+              <View style={{ padding: 24, alignItems: 'center', gap: 10 }}>
+                <Text style={{ fontSize: 15, fontWeight: '800', color: '#18181b' }}>
+                  No memories within {radiusKm} km yet
+                </Text>
+                <Text style={{ fontSize: 13, color: '#52525b', textAlign: 'center' }}>
+                  Leave a note, photo, voice clip, video, or 3D gift so matches discover it nearby.
+                </Text>
+                <Pressable
+                  onPress={() => {
+                    setMemoriesListOpen(false);
+                    setLeaveModalOpen(true);
+                  }}
+                  style={[s.pmPrimaryYellowBtn, { width: '100%' }]}
+                >
+                  <Ionicons name="add" size={17} color="#18181b" />
+                  <Text style={s.pmPrimaryYellowText}>Leave a memory</Text>
+                </Pressable>
+              </View>
+            ) : (
+              memories.map((m) => (
+                <Pressable
+                  key={m.id}
+                  onPress={() => {
+                    setMemoriesListOpen(false);
+                    setSelectedMemory(m);
+                  }}
+                  style={s.pmPlaceRow}
+                >
+                  <View style={[s.pmPlaceIcon, { backgroundColor: '#fce7f3' }]}>
+                    <Text style={{ fontSize: 18 }}>
+                      {m.kind === '3d_gift' ? '🎁' : m.kind === 'voice' ? '🎙️' : m.kind === 'video' ? '🎬' : '💌'}
+                    </Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontWeight: '800', color: '#000', fontSize: 14 }} numberOfLines={1}>
+                      {m.title || 'Pinned Memory'}
+                    </Text>
+                    <Text style={{ color: '#52525b', fontSize: 12 }} numberOfLines={2}>
+                      {m.ownerName} · {formatDistanceLabel(haversineKm(activeCoords.lat, activeCoords.lng, m.lat, m.lng))} · {m.text}
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={18} color="#52525b" />
+                </Pressable>
+              ))
+            )}
+          </ScrollView>
+        </View>
+      </Modal>
+
       {active3DVenue && (
         <VenueWorld3DNative
           venue={active3DVenue}
@@ -1950,30 +2528,213 @@ const s = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#0c0f16' },
   mapStage: { position: 'relative', overflow: 'hidden', backgroundColor: '#141923' },
   topHud: { position: 'absolute', left: 12, right: 12, top: 0, zIndex: 30, gap: 8 },
-  topHeaderRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  topHeaderRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   topAvatarBtn: { elevation: 6 },
-  cityHeadline: {
-    color: '#fff',
-    fontSize: 17,
-    fontWeight: '900',
-    textShadowColor: 'rgba(0,0,0,0.8)',
-    textShadowRadius: 6,
-  },
-  weatherRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  weatherText: {
-    color: '#e4e4e7',
-    fontSize: 12,
-    fontWeight: '800',
-    textShadowColor: 'rgba(0,0,0,0.8)',
-    textShadowRadius: 4,
-  },
-  storyRingBtn: {
-    backgroundColor: 'rgba(24,24,27,0.9)',
+  modeSwitcher: {
+    flexDirection: 'row',
+    alignItems: 'center',
     borderRadius: 999,
-    borderWidth: 2,
-    borderColor: '#38bdf8',
-    paddingHorizontal: 10,
+    borderWidth: 1,
+    padding: 3,
+    gap: 3,
+    elevation: 4,
+  },
+  modeBtn: {
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+  },
+  modeBtnText: { fontSize: 11.5, fontWeight: '900' },
+  cityBadgePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: 999,
+    paddingHorizontal: 9,
     paddingVertical: 6,
+    elevation: 4,
+  },
+  pmSegmentContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.96)',
+    borderRadius: 999,
+    padding: 4,
+    gap: 4,
+    elevation: 5,
+    shadowColor: '#000',
+    shadowOpacity: 0.12,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  pmSegmentTab: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    borderRadius: 999,
+    paddingVertical: 8,
+  },
+  pmSegmentTabActive: { backgroundColor: '#f7e216' },
+  pmSegmentText: { color: '#18181b', fontSize: 12.5, fontWeight: '700' },
+  pmSparkleBtn: {
+    width: 36,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(255,255,255,0.96)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 3,
+  },
+  lightFilterPill: {
+    backgroundColor: 'rgba(255,255,255,0.95)',
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    elevation: 3,
+  },
+  lightFilterPillActive: { backgroundColor: '#f7e216' },
+  lightFilterText: { color: '#18181b', fontSize: 12.5, fontWeight: '800' },
+  pmPointsPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(255,255,255,0.96)',
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    elevation: 3,
+  },
+  pmPointsHeart: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: '#f7e216',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lightCircleBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255,255,255,0.96)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: '#e4e4e7',
+    elevation: 4,
+  },
+  pmBottomSheet: {
+    backgroundColor: '#fff',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingHorizontal: 16,
+    paddingTop: 14,
+    paddingBottom: 14,
+    gap: 10,
+    borderTopWidth: 1,
+    borderColor: '#e4e4e7',
+    elevation: 10,
+  },
+  pmIconTile: {
+    width: 42,
+    height: 42,
+    borderRadius: 13,
+    backgroundColor: '#f7e216',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pmSheetTitle: { fontSize: 15.5, fontWeight: '900', color: '#18181b' },
+  pmSheetSub: { fontSize: 12, color: '#52525b', marginTop: 2 },
+  pmListBtn: {
+    backgroundColor: '#f4f4f5',
+    borderRadius: 999,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderWidth: 1,
+    borderColor: '#e4e4e7',
+  },
+  pmRadiusChip: {
+    backgroundColor: '#f4f4f5',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderWidth: 1,
+    borderColor: '#e4e4e7',
+  },
+  pmRadiusChipActive: { backgroundColor: '#f7e216', borderColor: '#f7e216' },
+  pmPrimaryYellowBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#f7e216',
+    borderRadius: 999,
+    paddingVertical: 13,
+    paddingHorizontal: 16,
+  },
+  pmPrimaryYellowText: { color: '#18181b', fontSize: 14, fontWeight: '900' },
+  pmSecondaryDarkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#18181b',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  indigoVenueCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#2b1fd9',
+    borderRadius: 18,
+    padding: 12,
+  },
+  magentaHuntBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#ec4899',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  pmVideoDropBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#18181b',
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+  },
+  pmPersonCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#f4f4f5',
+    borderRadius: 16,
+    padding: 10,
+    borderWidth: 1,
+    borderColor: '#e4e4e7',
+  },
+  pmPlaceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: '#f4f4f5',
+    borderRadius: 16,
+    padding: 12,
+  },
+  pmPlaceIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: '#e4e4e7',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   pillStrip: { gap: 7, paddingRight: 16 },
   darkPill: {

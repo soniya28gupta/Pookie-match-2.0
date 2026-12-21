@@ -40,6 +40,13 @@ function GoogleIcon() {
   );
 }
 
+interface Msg91WidgetConfig {
+  widgetName?: string;
+  scriptUrl?: string;
+  widgetId: string;
+  tokenAuth: string;
+}
+
 export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const [tab, setTab] = useState<'login' | 'register' | 'phone'>('login');
   const [name, setName] = useState('');
@@ -55,16 +62,25 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const [resendCooldown, setResendCooldown] = useState(0);
   const [googleClientId, setGoogleClientId] = useState<string | null>(null);
   const [googleConfigured, setGoogleConfigured] = useState(false);
+  const [msg91Widget, setMsg91Widget] = useState<Msg91WidgetConfig | null>(null);
+  const [widgetReqId, setWidgetReqId] = useState<string | null>(null);
+  const [pendingWidgetToken, setPendingWidgetToken] = useState<string | null>(null);
   const [demoLoginAllowed, setDemoLoginAllowed] = useState(false);
   const [otpStatus, setOtpStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    apiFetch<{ googleConfigured?: boolean; googleClientId?: string | null; demoLoginAllowed?: boolean }>('/api/auth/providers')
+    apiFetch<{
+      googleConfigured?: boolean;
+      googleClientId?: string | null;
+      msg91Widget?: Msg91WidgetConfig | null;
+      demoLoginAllowed?: boolean;
+    }>('/api/auth/providers')
       .then((res) => {
         setGoogleConfigured(Boolean(res.googleConfigured && res.googleClientId));
         setGoogleClientId(res.googleClientId || null);
+        setMsg91Widget(res.msg91Widget?.widgetId && res.msg91Widget?.tokenAuth ? res.msg91Widget : null);
         setDemoLoginAllowed(Boolean(res.demoLoginAllowed));
       })
       .catch(() => {});
@@ -131,15 +147,131 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
     }
   }
 
+  async function ensureMsg91WidgetReady(cfg: Msg91WidgetConfig, identifierDigits: string) {
+    const w = window as unknown as {
+      initSendOTP?: (c: Record<string, unknown>) => void;
+      sendOtp?: (id: string, onSuccess?: (d: any) => void, onFailure?: (e: any) => void) => void;
+      retryOtp?: (ch: string | null, onSuccess?: (d: any) => void, onFailure?: (e: any) => void, reqId?: string) => void;
+      verifyOtp?: (otp: string, onSuccess?: (d: any) => void, onFailure?: (e: any) => void, reqId?: string) => void;
+      __pmMsg91Callback?: { resolve: (t: string) => void; reject: (err: Error) => void } | null;
+    };
+
+    if (!w.initSendOTP) {
+      await new Promise<void>((resolve, reject) => {
+        const existing = document.querySelector<HTMLScriptElement>('script[data-msg91-otp="true"]');
+        if (existing) {
+          existing.addEventListener('load', () => resolve(), { once: true });
+          existing.addEventListener('error', () => reject(new Error('Failed to load MSG91 OTP widget.')), { once: true });
+          if (w.initSendOTP) resolve();
+          return;
+        }
+        const script = document.createElement('script');
+        script.src = cfg.scriptUrl || 'https://verify.msg91.com/otp-provider.js';
+        script.async = true;
+        script.dataset.msg91Otp = 'true';
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('Failed to load MSG91 OTP widget script.'));
+        document.head.appendChild(script);
+      });
+    }
+
+    if (!w.sendOtp || !w.verifyOtp) {
+      w.initSendOTP?.({
+        widgetId: cfg.widgetId,
+        tokenAuth: cfg.tokenAuth,
+        identifier: identifierDigits,
+        exposeMethods: true,
+        success: (data: any) => {
+          const token = extractMsg91Token(data);
+          if (token && w.__pmMsg91Callback) {
+            const cb = w.__pmMsg91Callback;
+            w.__pmMsg91Callback = null;
+            cb.resolve(token);
+          }
+        },
+        failure: (err: any) => {
+          if (w.__pmMsg91Callback) {
+            const cb = w.__pmMsg91Callback;
+            w.__pmMsg91Callback = null;
+            cb.reject(new Error(err?.message || 'OTP verification failed'));
+          }
+        },
+      });
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return w;
+  }
+
+  function extractMsg91Token(data: any): string {
+    if (!data) return '';
+    if (typeof data === 'string' && data.split('.').length === 3) return data;
+    if (typeof data?.['access-token'] === 'string') return data['access-token'];
+    if (typeof data?.accessToken === 'string') return data.accessToken;
+    if (typeof data?.message === 'string' && data.message.split('.').length === 3) return data.message;
+    return '';
+  }
+
+  async function completeWidgetVerification(accessToken: string) {
+    const res = await apiFetch<{ user: UserProfile; token: string }>('/api/auth/otp/widget-verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        accessToken,
+        countryCode,
+        phone,
+        name: name.trim() || undefined,
+        city: city.trim() || 'Mumbai',
+        age: Number(age) || 22,
+        adultConfirmed,
+      }),
+    });
+    setPendingWidgetToken(null);
+    setStoredToken(res.token);
+    onAuthenticated(res.user);
+  }
+
   async function handleSendOtp() {
     setError(null);
     setOtpStatus(null);
-    if (!/^\d{7,14}$/.test(phone.replace(/\D/g, ''))) {
+    setPendingWidgetToken(null);
+    const digits = phone.replace(/\D/g, '');
+    if (!/^\d{7,14}$/.test(digits)) {
       setError('Enter a valid mobile number (without spaces).');
       return;
     }
+    const ccDigits = countryCode.replace(/\D/g, '') || '91';
+    const identifierDigits = `${ccDigits}${digits}`;
+
     setLoading(true);
     try {
+      if (msg91Widget) {
+        const w = await ensureMsg91WidgetReady(msg91Widget, identifierDigits);
+        if (otpSent && widgetReqId && w.retryOtp) {
+          await new Promise<void>((resolve, reject) => {
+            w.retryOtp!(
+              null,
+              () => resolve(),
+              (err: any) => reject(new Error(err?.message || 'Unable to resend OTP via MSG91 widget.')),
+              widgetReqId
+            );
+          });
+        } else if (w.sendOtp) {
+          const reqId = await new Promise<string | null>((resolve, reject) => {
+            w.sendOtp!(
+              identifierDigits,
+              (data: any) => resolve(typeof data?.reqId === 'string' ? data.reqId : typeof data?.message === 'string' ? data.message : null),
+              (err: any) => reject(new Error(err?.message || 'Unable to send OTP via MSG91 widget.'))
+            );
+          });
+          setWidgetReqId(reqId);
+        } else {
+          throw new Error('MSG91 OTP widget failed to initialize in this browser.');
+        }
+        setOtpSent(true);
+        setResendCooldown(60);
+        setOtpStatus(`OTP sent to +${identifierDigits}. Valid for 5 minutes.`);
+        return;
+      }
+
       const res = await apiFetch<{ ok: boolean; phone: string; cooldownSec?: number }>('/api/auth/otp/send', {
         method: 'POST',
         body: JSON.stringify({ countryCode, phone }),
@@ -157,18 +289,62 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   async function handleVerifyOtp() {
     setError(null);
     setOtpStatus(null);
-    if (!/^\d{6}$/.test(otpCode.trim())) {
-      setError('Enter the 6-digit OTP sent to your mobile number.');
+    const cleanOtp = otpCode.trim();
+    if (!pendingWidgetToken && !/^\d{4,8}$/.test(cleanOtp)) {
+      setError('Enter the verification code sent to your mobile number.');
       return;
     }
     setLoading(true);
     try {
+      if (pendingWidgetToken) {
+        await completeWidgetVerification(pendingWidgetToken);
+        return;
+      }
+
+      if (msg91Widget) {
+        const digits = phone.replace(/\D/g, '');
+        const ccDigits = countryCode.replace(/\D/g, '') || '91';
+        const w = await ensureMsg91WidgetReady(msg91Widget, `${ccDigits}${digits}`);
+        if (!w.verifyOtp) {
+          throw new Error('MSG91 OTP widget verify method unavailable.');
+        }
+        const accessToken = await new Promise<string>((resolve, reject) => {
+          w.__pmMsg91Callback = { resolve, reject };
+          w.verifyOtp!(
+            cleanOtp,
+            (data: any) => {
+              const token = extractMsg91Token(data);
+              if (token) {
+                w.__pmMsg91Callback = null;
+                resolve(token);
+              }
+            },
+            (err: any) => {
+              w.__pmMsg91Callback = null;
+              reject(new Error(err?.message || 'Incorrect or expired OTP.'));
+            },
+            widgetReqId || undefined
+          );
+        });
+
+        try {
+          await completeWidgetVerification(accessToken);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'OTP verification failed';
+          if (/18\+/i.test(msg)) {
+            setPendingWidgetToken(accessToken);
+          }
+          throw err;
+        }
+        return;
+      }
+
       const res = await apiFetch<{ user: UserProfile; token: string }>('/api/auth/otp/verify', {
         method: 'POST',
         body: JSON.stringify({
           countryCode,
           phone,
-          code: otpCode.trim(),
+          code: cleanOtp,
           name: name.trim() || undefined,
           city: city.trim() || 'Mumbai',
           age: Number(age) || 22,
@@ -387,15 +563,15 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
                 <>
                   <div>
                     <label className="block text-xs font-medium text-[var(--pm-text-muted)] mb-1.5">
-                      6-Digit Verification Code
+                      OTP Verification Code
                     </label>
                     <input
                       type="text"
                       inputMode="numeric"
-                      maxLength={6}
+                      maxLength={8}
                       value={otpCode}
                       onChange={(e) => setOtpCode(e.target.value)}
-                      placeholder="123456"
+                      placeholder="Enter OTP"
                       className="w-full rounded-xl border border-[var(--pm-border)] bg-[var(--pm-surface-muted)] px-3.5 py-2.5 text-sm tracking-widest outline-none focus:border-pink-500 font-mono-num"
                     />
                   </div>

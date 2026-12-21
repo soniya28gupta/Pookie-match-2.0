@@ -1,3 +1,4 @@
+import './hermesPolyfills';
 import * as THREE from 'three';
 
 function padTo4Bytes(len: number): number {

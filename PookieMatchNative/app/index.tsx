@@ -222,6 +222,9 @@ function HomeScreen() {
   const [otpSent, setOtpSent] = useState(false);
   const [otpStatusMsg, setOtpStatusMsg] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
+  const [msg91Widget, setMsg91Widget] = useState<{ widgetId: string; tokenAuth: string } | null>(null);
+  const [widgetReqId, setWidgetReqId] = useState<string | null>(null);
+  const [pendingWidgetToken, setPendingWidgetToken] = useState<string | null>(null);
   const [googleClientId, setGoogleClientId] = useState<string>(
     () => (process.env.EXPO_PUBLIC_GOOGLE_CLIENT_ID || '').trim()
   );
@@ -392,6 +395,11 @@ function HomeScreen() {
               setGoogleClientId(String(p.googleClientId));
             }
             setGoogleWebBridgeConfigured(Boolean(p?.googleWebBridgeConfigured));
+            setMsg91Widget(
+              p?.msg91Widget?.widgetId && p?.msg91Widget?.tokenAuth
+                ? { widgetId: String(p.msg91Widget.widgetId), tokenAuth: String(p.msg91Widget.tokenAuth) }
+                : null
+            );
             setDemoLoginAllowed(Boolean(p?.demoLoginAllowed));
           })
           .catch(() => {});
@@ -692,10 +700,81 @@ function HomeScreen() {
     if (busy) return;
     setErr('');
     setOtpStatusMsg('');
-    if (!/^\d{7,14}$/.test(phoneNumber.replace(/\D/g, ''))) {
+    setPendingWidgetToken(null);
+    const digits = phoneNumber.replace(/\D/g, '');
+    if (!/^\d{7,14}$/.test(digits)) {
       setErr('Please enter a valid mobile number.');
       return;
     }
+
+    let activeWidget = msg91Widget;
+    if (!activeWidget) {
+      try {
+        const p: any = await api('/api/auth/providers');
+        if (p?.msg91Widget?.widgetId && p?.msg91Widget?.tokenAuth) {
+          activeWidget = { widgetId: String(p.msg91Widget.widgetId), tokenAuth: String(p.msg91Widget.tokenAuth) };
+          setMsg91Widget(activeWidget);
+        }
+      } catch {
+        // fallback below handles error cleanly
+      }
+    }
+
+    if (activeWidget) {
+      setBusy(true);
+      try {
+        const identifierDigits = `${countryCode.replace(/\D/g, '') || '91'}${digits}`;
+        const isRetry = Boolean(otpSent && widgetReqId);
+        const url = isRetry
+          ? 'https://control.msg91.com/api/v5/widget/retryOtp'
+          : 'https://control.msg91.com/api/v5/widget/sendOtp';
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            tokenAuth: activeWidget.tokenAuth,
+          },
+          body: JSON.stringify(
+            isRetry
+              ? {
+                  widgetId: activeWidget.widgetId,
+                  tokenAuth: activeWidget.tokenAuth,
+                  reqId: widgetReqId,
+                  retryChannel: null,
+                }
+              : {
+                  widgetId: activeWidget.widgetId,
+                  tokenAuth: activeWidget.tokenAuth,
+                  identifier: identifierDigits,
+                }
+          ),
+        });
+        const body: any = await resp.json().catch(() => ({}));
+        if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success') {
+          setErr(body?.message || 'Unable to deliver OTP via MSG91 SecureOTPWidgetES31.');
+          return;
+        }
+        if (!isRetry) {
+          const nextReqId =
+            (typeof body?.reqId === 'string' && body.reqId) ||
+            (typeof body?.data?.reqId === 'string' && body.data.reqId) ||
+            (typeof body?.data?.requestId === 'string' && body.data.requestId) ||
+            (typeof body?.data?.request_id === 'string' && body.data.request_id) ||
+            (typeof body?.message === 'string' ? body.message : null);
+          setWidgetReqId(nextReqId);
+        }
+        setOtpSent(true);
+        setResendCooldown(60);
+        setOtpStatusMsg(`OTP sent to +${identifierDigits}. Expires in 5 minutes.`);
+      } catch (e: any) {
+        setErr(e?.message || 'Unable to reach MSG91 widget gateway.');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     const res: any = await act('/api/auth/otp/send', {
       countryCode,
       phone: phoneNumber,
@@ -711,14 +790,103 @@ function HomeScreen() {
     if (busy) return;
     setErr('');
     setOtpStatusMsg('');
-    if (!/^\d{6}$/.test(otpCode.trim())) {
-      setErr('Enter the 6-digit OTP sent to your phone.');
+    const cleanOtp = otpCode.trim();
+    if (!pendingWidgetToken && !/^\d{4,8}$/.test(cleanOtp)) {
+      setErr('Enter the verification code sent to your phone.');
       return;
     }
+
+    if (pendingWidgetToken) {
+      const res: any = await act('/api/auth/otp/widget-verify', {
+        accessToken: pendingWidgetToken,
+        countryCode,
+        phone: phoneNumber,
+        name: name.trim() || undefined,
+        city: city.trim() || 'Mumbai',
+        age: Number(age) || 22,
+        adultConfirmed,
+      });
+      if (res?.token) {
+        setPendingWidgetToken(null);
+        await setToken(res.token);
+        setUser(res.user);
+        await refresh(tabRef.current);
+      }
+      return;
+    }
+
+    if (msg91Widget && widgetReqId) {
+      setBusy(true);
+      let widgetToken = '';
+      try {
+        const resp = await fetch('https://control.msg91.com/api/v5/widget/verifyOtp', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            tokenAuth: msg91Widget.tokenAuth,
+          },
+          body: JSON.stringify({
+            widgetId: msg91Widget.widgetId,
+            tokenAuth: msg91Widget.tokenAuth,
+            reqId: widgetReqId,
+            otp: cleanOtp,
+          }),
+        });
+        const body: any = await resp.json().catch(() => ({}));
+        widgetToken =
+          body?.['access-token'] ||
+          body?.accessToken ||
+          body?.data?.['access-token'] ||
+          body?.data?.accessToken ||
+          (typeof body?.message === 'string' && body.message.split('.').length === 3 ? body.message : '');
+        if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success' || !widgetToken) {
+          setErr(body?.message || 'Incorrect or expired OTP.');
+          setBusy(false);
+          return;
+        }
+      } catch (e: any) {
+        setErr(e?.message || 'Unable to verify OTP with MSG91 widget.');
+        setBusy(false);
+        return;
+      } finally {
+        setBusy(false);
+      }
+
+      try {
+        setBusy(true);
+        const res: any = await api('/api/auth/otp/widget-verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            accessToken: widgetToken,
+            countryCode,
+            phone: phoneNumber,
+            name: name.trim() || undefined,
+            city: city.trim() || 'Mumbai',
+            age: Number(age) || 22,
+            adultConfirmed,
+          }),
+        });
+        if (res?.token) {
+          setPendingWidgetToken(null);
+          await setToken(res.token);
+          setUser(res.user);
+          await refresh(tabRef.current);
+        }
+      } catch (e: any) {
+        const msg = e?.message || 'Server verification failed';
+        if (/18\+/i.test(msg)) setPendingWidgetToken(widgetToken);
+        setErr(msg);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     const res: any = await act('/api/auth/otp/verify', {
       countryCode,
       phone: phoneNumber,
-      code: otpCode.trim(),
+      code: cleanOtp,
       name: name.trim() || undefined,
       city: city.trim() || 'Mumbai',
       age: Number(age) || 22,
@@ -734,7 +902,30 @@ function HomeScreen() {
   async function startGoogleSignIn() {
     if (busy) return;
     setErr('');
-    if (googleWebBridgeConfigured) {
+    let bridgeReady = googleWebBridgeConfigured;
+    let resolvedClientId = googleClientId;
+    if (!bridgeReady) {
+      setBusy(true);
+      try {
+        const p: any = await api('/api/auth/providers');
+        bridgeReady = Boolean(p?.googleWebBridgeConfigured);
+        if (bridgeReady) setGoogleWebBridgeConfigured(true);
+        if (!resolvedClientId && p?.googleClientId) {
+          resolvedClientId = String(p.googleClientId);
+          setGoogleClientId(resolvedClientId);
+        }
+      } catch (e: any) {
+        setBusy(false);
+        setErr(
+          e?.message ||
+            'Unable to reach backend to start Google Sign-In. Please wait 15 seconds while the server wakes up and try again.'
+        );
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+    if (bridgeReady) {
       try {
         await Linking.openURL(`${API_BASE_URL}/api/auth/google/start?platform=mobile`);
       } catch {
@@ -742,7 +933,7 @@ function HomeScreen() {
       }
       return;
     }
-    if (!googleClientId) {
+    if (!resolvedClientId) {
       setErr(
         'Google Sign-In requires GOOGLE_WEB_CLIENT_ID & GOOGLE_WEB_CLIENT_SECRET on Render (recommended) or EXPO_PUBLIC_GOOGLE_CLIENT_ID + GOOGLE_ANDROID_CLIENT_ID.'
       );
@@ -753,7 +944,7 @@ function HomeScreen() {
     const authUrl =
       'https://accounts.google.com/o/oauth2/v2/auth?' +
       new URLSearchParams({
-        client_id: googleClientId,
+        client_id: resolvedClientId,
         redirect_uri: redirectUri,
         response_type: 'id_token',
         scope: 'openid email profile',
@@ -1165,10 +1356,10 @@ function HomeScreen() {
                   <>
                     <TextInput
                       style={[s.input, { letterSpacing: 4, fontWeight: '700' }, isDark && s.darkInput]}
-                      placeholder="Enter 6-digit OTP"
+                      placeholder="Enter OTP code"
                       placeholderTextColor={placeholderColor}
                       keyboardType="number-pad"
-                      maxLength={6}
+                      maxLength={8}
                       value={otpCode}
                       onChangeText={(v) => {
                         setOtpCode(v);

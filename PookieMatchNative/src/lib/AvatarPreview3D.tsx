@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PanResponder, StyleSheet, Text, View } from 'react-native';
 import { GLView } from 'expo-gl';
+import './hermesPolyfills';
 import * as THREE from 'three';
 import { createExpoWebGLRenderer } from './threeRenderer';
 

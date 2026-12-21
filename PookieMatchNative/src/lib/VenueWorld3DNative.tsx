@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { GLView } from 'expo-gl';
+import './hermesPolyfills';
 import * as THREE from 'three';
 import { api } from './api';
 import { playTone } from './feedback';

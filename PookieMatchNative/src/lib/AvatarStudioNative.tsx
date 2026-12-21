@@ -3,6 +3,7 @@ import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from
 import { Ionicons } from '@expo/vector-icons';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
+import './hermesPolyfills';
 import * as THREE from 'three';
 import { AvatarPreview3D, buildAvatarGroup } from './AvatarPreview3D';
 import { buildGlbFromGroup } from './glbExporter';
