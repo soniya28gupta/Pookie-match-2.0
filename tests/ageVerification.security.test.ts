@@ -184,6 +184,21 @@ async function main() {
       assert.equal(gLink.status, 200);
       assert.equal(gLink.data.user.adultVerified, true);
 
+      // Existing legacy pre-c70d329 adult user (adultVerified: false) is promoted on Google sign-in
+      const legacyUser = testDb.users.find((u) => u.id === userId)!;
+      legacyUser.adultVerified = false;
+      legacyUser.verificationStatus = 'NOT_STARTED';
+      const gLegacyLogin = await reqJson(baseUrl, '/api/auth/google', {
+        method: 'POST',
+        body: JSON.stringify({ idToken: 'valid-mock-id-token', adultConfirmed: true, city: 'Mumbai' }),
+      });
+      assert.equal(gLegacyLogin.status, 200);
+      assert.equal(gLegacyLogin.data.user.adultVerified, true);
+      const discAfterPromo = await reqJson(baseUrl, '/api/discover', {
+        headers: { Authorization: `Bearer ${gLegacyLogin.data.token}` },
+      });
+      assert.equal(discAfterPromo.status, 200);
+
       // Different googleSub claiming same email rejected (409)
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);

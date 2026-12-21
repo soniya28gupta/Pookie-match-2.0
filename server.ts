@@ -1316,8 +1316,28 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     };
   }
 
+  function ensureDirectAdultAccess(user: StoredUser, now: number): boolean {
+    if (
+      typeof user.age === 'number' &&
+      user.age >= 18 &&
+      user.verificationStatus !== 'REJECTED' &&
+      !user.adultVerified
+    ) {
+      user.adultVerified = true;
+      user.verificationStatus = 'VERIFIED';
+      user.verifiedAt = user.verifiedAt || now;
+      user.verificationUpdatedAt = now;
+      if (!user.badges.includes('Verified 18+')) {
+        user.badges.push('Verified 18+');
+      }
+      return true;
+    }
+    return false;
+  }
+
   async function issueUserSession(user: StoredUser, res: Response, req: Request, statusCode = 200): Promise<void> {
     const now = Date.now();
+    ensureDirectAdultAccess(user, now);
     const token = crypto.randomBytes(32).toString('hex');
     db.sessions = db.sessions.filter((session) => session.expiresAt > now);
     db.sessions.push({ token, userId: user.id, createdAt: now, expiresAt: now + 14 * 86400_000 });
@@ -1924,6 +1944,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   app.post('/api/auth/refresh', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const now = Date.now();
+    ensureDirectAdultAccess(user, now);
     const token = req.sessionToken!;
     const session = db.sessions.find((s) => s.token === token && s.userId === user.id);
     if (session) {
@@ -1976,8 +1997,16 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     res.json({ ok: true });
   });
 
-  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ user: sanitizeUser(req.user!), token: req.sessionToken });
+  app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    if (ensureDirectAdultAccess(user, Date.now())) {
+      try {
+        await persistDb();
+      } catch (err) {
+        console.error('Failed to persist direct adult promotion:', err);
+      }
+    }
+    res.json({ user: sanitizeUser(user), token: req.sessionToken });
   });
 
   // 18+ Third-Party Age Verification Endpoints (Never trusts client verification flags)

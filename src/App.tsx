@@ -57,6 +57,14 @@ export default function App() {
   const reconnectTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    if (
+      typeof window !== 'undefined' &&
+      (window.location.hash.includes('google_id_token=') ||
+        window.location.hash.includes('google_auth_error='))
+    ) {
+      setBooting(false);
+      return;
+    }
     apiFetch<{ user: UserProfile; token?: string }>('/api/auth/me')
       .then((res) => {
         if (res.token && !getStoredToken()) {
