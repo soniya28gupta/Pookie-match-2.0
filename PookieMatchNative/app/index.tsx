@@ -804,11 +804,13 @@ function HomeScreen() {
       return;
     }
 
+    const cleanPhoneDigits = phoneNumber.replace(/\D/g, '').replace(/^0+/, '');
+
     if (pendingWidgetToken) {
       const res: any = await act('/api/auth/otp/widget-verify', {
         accessToken: pendingWidgetToken,
         countryCode,
-        phone: phoneNumber,
+        phone: cleanPhoneDigits,
         name: name.trim() || undefined,
         city: city.trim() || 'Mumbai',
         age: Number(age) || 22,
@@ -816,7 +818,11 @@ function HomeScreen() {
       });
       if (res?.token) {
         setPendingWidgetToken(null);
+        setWidgetReqId(null);
+        setOtpSent(false);
+        setOtpCode('');
         await setToken(res.token);
+        userRef.current = res.user;
         setUser(res.user);
         await refresh(tabRef.current);
       }
@@ -847,12 +853,17 @@ function HomeScreen() {
           body?.accessToken ||
           body?.data?.['access-token'] ||
           body?.data?.accessToken ||
-          (typeof body?.message === 'string' && body.message.split('.').length === 3 ? body.message : '');
-        if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success' || !widgetToken) {
+          (typeof body?.message === 'string' &&
+          body.message.trim().length >= 16 &&
+          !/^otp verified/i.test(body.message.trim())
+            ? body.message.trim()
+            : '');
+        if (!resp.ok || String(body?.type || body?.status || '').toLowerCase() !== 'success' || !widgetToken) {
           setErr(body?.message || 'Incorrect or expired OTP.');
           setBusy(false);
           return;
         }
+        setPendingWidgetToken(widgetToken);
       } catch (e: any) {
         setErr(e?.message || 'Unable to verify OTP with MSG91 widget.');
         setBusy(false);
@@ -868,7 +879,7 @@ function HomeScreen() {
           body: JSON.stringify({
             accessToken: widgetToken,
             countryCode,
-            phone: phoneNumber,
+            phone: cleanPhoneDigits,
             name: name.trim() || undefined,
             city: city.trim() || 'Mumbai',
             age: Number(age) || 22,
@@ -877,13 +888,19 @@ function HomeScreen() {
         });
         if (res?.token) {
           setPendingWidgetToken(null);
+          setWidgetReqId(null);
+          setOtpSent(false);
+          setOtpCode('');
           await setToken(res.token);
+          userRef.current = res.user;
           setUser(res.user);
           await refresh(tabRef.current);
         }
       } catch (e: any) {
         const msg = e?.message || 'Server verification failed';
-        if (/18\+/i.test(msg)) setPendingWidgetToken(widgetToken);
+        if (/already been used|invalid access-token/i.test(msg)) {
+          setPendingWidgetToken(null);
+        }
         setErr(msg);
       } finally {
         setBusy(false);

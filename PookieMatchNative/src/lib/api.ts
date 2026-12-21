@@ -68,7 +68,9 @@ function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Pr
 }
 
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const token = await getToken();
+  const isUnauthAuthEndpoint =
+    path.startsWith('/api/auth/') && path !== '/api/auth/me' && path !== '/api/auth/refresh';
+  const token = isUnauthAuthEndpoint ? null : await getToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {}),
@@ -93,6 +95,9 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 
   const data = await response.json().catch(() => ({}));
   if (response.status === 401) {
+    if (isUnauthAuthEndpoint) {
+      throw new Error(data?.error || 'Authentication verification failed (401).');
+    }
     await setToken(null);
     throw new Error('Your session expired. Please sign in again.');
   }

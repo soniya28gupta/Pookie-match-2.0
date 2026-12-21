@@ -1116,12 +1116,17 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       });
       const body = (await resp.json().catch(() => ({}))) as {
         type?: string;
+        status?: string;
         message?: unknown;
-        data?: { mobile?: unknown; identifier?: unknown } | unknown;
+        mobile?: unknown;
+        identifier?: unknown;
+        phone?: unknown;
+        data?: { mobile?: unknown; identifier?: unknown; phone?: unknown; contact?: unknown } | unknown;
         code?: number | string;
       };
 
-      if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success') {
+      const statusFlag = String(body?.type || body?.status || '').toLowerCase();
+      if (!resp.ok || statusFlag !== 'success') {
         const msg =
           typeof body?.message === 'string' && body.message.trim()
             ? body.message.trim()
@@ -1129,15 +1134,48 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
         return { ok: false, status: resp.ok ? 401 : 502, error: msg };
       }
 
-      const candidateIdentifier =
-        typeof body.message === 'string' || typeof body.message === 'number'
-          ? body.message
-          : typeof body.data === 'object' && body.data !== null
-          ? (body.data as { mobile?: unknown; identifier?: unknown }).mobile ??
-            (body.data as { identifier?: unknown }).identifier
-          : body.data;
+      const candidates: unknown[] = [body.message];
+      if (typeof body.data === 'object' && body.data !== null) {
+        const d = body.data as Record<string, unknown>;
+        candidates.push(d.mobile, d.identifier, d.phone, d.contact);
+      } else if (body.data !== undefined) {
+        candidates.push(body.data);
+      }
+      candidates.push(body.mobile, body.identifier, body.phone);
 
-      const verifiedPhone = normalizeVerifiedIdentifierToE164(candidateIdentifier);
+      // MSG91 sometimes returns prose in body.message ("Token verified"); inspect verified JWT claims
+      const jwtParts = trimmedToken.split('.');
+      if (jwtParts.length === 3) {
+        try {
+          const decoded = JSON.parse(Buffer.from(jwtParts[1], 'base64url').toString('utf8')) as Record<
+            string,
+            unknown
+          >;
+          candidates.push(
+            decoded.identifier,
+            decoded.mobile,
+            decoded.phone,
+            decoded.userMobile,
+            decoded.contact
+          );
+          if (typeof decoded.data === 'object' && decoded.data !== null) {
+            const dd = decoded.data as Record<string, unknown>;
+            candidates.push(dd.identifier, dd.mobile, dd.phone);
+          }
+        } catch {
+          // non-JSON or opaque token
+        }
+      }
+
+      let verifiedPhone: string | null = null;
+      for (const candidate of candidates) {
+        const parsed = normalizeVerifiedIdentifierToE164(candidate);
+        if (parsed) {
+          verifiedPhone = parsed;
+          break;
+        }
+      }
+
       if (!verifiedPhone) {
         return {
           ok: false,
@@ -1688,18 +1726,28 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       return;
     }
 
+    let resolvedVerifiedPhone = verified.verifiedPhone;
     if (phone) {
       const requestedPhone = normalizePhoneNumber(countryCode || '+91', phone);
-      if (!requestedPhone || requestedPhone !== verified.verifiedPhone) {
+      const verifiedDigits = resolvedVerifiedPhone.replace(/\D/g, '');
+      const requestedDigits = requestedPhone ? requestedPhone.replace(/\D/g, '') : '';
+      const localDigitsMatch =
+        Boolean(requestedPhone) &&
+        verifiedDigits.length === 10 &&
+        requestedDigits.endsWith(verifiedDigits);
+      if (!requestedPhone || (requestedPhone !== resolvedVerifiedPhone && !localDigitsMatch)) {
         res.status(401).json({
           error: 'Verified mobile number from MSG91 does not match the entered mobile number.',
         });
         return;
       }
+      if (localDigitsMatch && requestedPhone) {
+        resolvedVerifiedPhone = requestedPhone;
+      }
     }
 
     const issued = await issueVerifiedPhoneSession(
-      verified.verifiedPhone,
+      resolvedVerifiedPhone,
       { name, adultConfirmed, age, city },
       res,
       req

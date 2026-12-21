@@ -114,6 +114,19 @@ async function main() {
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
+        if (tok === 'hdr.proseplusdata.sig999') {
+          return new Response(
+            JSON.stringify({ type: 'success', message: 'Token verified successfully', data: { mobile: '919876543210' } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const jwtPayloadTok = Buffer.from(JSON.stringify({ identifier: '919876543210' })).toString('base64url');
+        if (tok === `hdr.${jwtPayloadTok}.sigjwt`) {
+          return new Response(
+            JSON.stringify({ type: 'success', message: 'Access token verified' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         if (
           tok === 'hdr.validpayload.sigone123' ||
           tok === 'hdr.validpayload.sigtwo123' ||
@@ -280,7 +293,7 @@ async function main() {
     assert.equal(mobileSend.data.phone, '+919876543219'); // leading zero normalized
     assert.equal(mobileSend.data.widgetSide, 'android');
 
-    // Web widget flow once MSG91_WEB_WIDGET_ID & MSG91_WEB_TOKEN_AUTH are set
+    // Web widget flow once MSG91_WEB_WIDGET_ID & MSG91_WEB_TOKEN_AUTH are set (prose message + data.mobile)
     process.env.MSG91_WEB_WIDGET_ID = 'test_web_widget_id';
     process.env.MSG91_WEB_TOKEN_AUTH = 'test_web_token_auth';
     const webProviders = await reqJson(baseUrl, '/api/auth/providers');
@@ -295,7 +308,7 @@ async function main() {
     const webVerify = await reqJson(baseUrl, '/api/auth/otp/widget-verify', {
       method: 'POST',
       body: JSON.stringify({
-        accessToken: 'hdr.webvalid.sigthree123',
+        accessToken: 'hdr.proseplusdata.sig999',
         countryCode: '+91',
         phone: '9876543210',
       }),
