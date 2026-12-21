@@ -64,7 +64,9 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const [googleClientId, setGoogleClientId] = useState<string | null>(null);
   const [googleConfigured, setGoogleConfigured] = useState(false);
   const [googleWebBridgeConfigured, setGoogleWebBridgeConfigured] = useState(false);
-  const [msg91Widget, setMsg91Widget] = useState<Msg91WidgetConfig | null>(null);
+  const [msg91WebWidget, setMsg91WebWidget] = useState<Msg91WidgetConfig | null>(null);
+  const [msg91WebConfigured, setMsg91WebConfigured] = useState(false);
+  const [otpProvider, setOtpProvider] = useState<string | null>(null);
   const [useBackendWidgetOtp, setUseBackendWidgetOtp] = useState(false);
   const [widgetReqId, setWidgetReqId] = useState<string | null>(null);
   const [pendingWidgetToken, setPendingWidgetToken] = useState<string | null>(null);
@@ -78,17 +80,20 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
       googleConfigured?: boolean;
       googleClientId?: string | null;
       googleWebBridgeConfigured?: boolean;
-      msg91Widget?: Msg91WidgetConfig | null;
+      otpProvider?: string | null;
+      msg91WebWidget?: Msg91WidgetConfig | null;
+      msg91WebConfigured?: boolean;
       demoLoginAllowed?: boolean;
     }>('/api/auth/providers')
       .then((res) => {
         setGoogleConfigured(Boolean(res.googleConfigured && res.googleClientId));
         setGoogleClientId(res.googleClientId || null);
         setGoogleWebBridgeConfigured(Boolean(res.googleWebBridgeConfigured));
-        setMsg91Widget(res.msg91Widget?.widgetId && res.msg91Widget?.tokenAuth ? res.msg91Widget : null);
-        if (res.msg91Widget && res.msg91Widget.webDirectAllowed === false) {
-          setUseBackendWidgetOtp(true);
-        }
+        setOtpProvider(res.otpProvider || null);
+        setMsg91WebWidget(
+          res.msg91WebWidget?.widgetId && res.msg91WebWidget?.tokenAuth ? res.msg91WebWidget : null
+        );
+        setMsg91WebConfigured(Boolean(res.msg91WebConfigured));
         setDemoLoginAllowed(Boolean(res.demoLoginAllowed));
       })
       .catch(() => {});
@@ -308,7 +313,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
     setError(null);
     setOtpStatus(null);
     setPendingWidgetToken(null);
-    const digits = phone.replace(/\D/g, '');
+    const digits = phone.replace(/\D/g, '').replace(/^0+/, '');
     if (!/^\d{7,14}$/.test(digits)) {
       setError('Enter a valid mobile number (without spaces).');
       return;
@@ -318,9 +323,35 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
     setLoading(true);
     try {
-      if (msg91Widget && !useBackendWidgetOtp) {
+      let activeWebWidget = msg91WebWidget;
+      let currentProvider = otpProvider;
+      if (!activeWebWidget && currentProvider !== 'twilio' && currentProvider !== 'msg91') {
+        const latest = await apiFetch<{
+          otpProvider?: string | null;
+          msg91WebWidget?: Msg91WidgetConfig | null;
+          msg91WebConfigured?: boolean;
+        }>('/api/auth/providers').catch(() => null);
+        if (latest) {
+          currentProvider = latest.otpProvider || currentProvider;
+          setOtpProvider(currentProvider);
+          if (latest.msg91WebWidget?.widgetId && latest.msg91WebWidget?.tokenAuth) {
+            activeWebWidget = latest.msg91WebWidget;
+            setMsg91WebWidget(activeWebWidget);
+            setMsg91WebConfigured(true);
+          }
+        }
+      }
+
+      if (currentProvider === 'msg91_widget' && !activeWebWidget) {
+        setError(
+          'Web OTP requires a browser-enabled MSG91 Web Widget (Mobile Integration OFF): configure MSG91_WEB_WIDGET_ID and MSG91_WEB_TOKEN_AUTH on the server. Android mobile OTP uses SecureOTPWidgetES31.'
+        );
+        return;
+      }
+
+      if (activeWebWidget && !useBackendWidgetOtp) {
         try {
-          const w = await ensureMsg91WidgetReady(msg91Widget, identifierDigits);
+          const w = await ensureMsg91WidgetReady(activeWebWidget, identifierDigits);
           if (otpSent && widgetReqId && w.retryOtp) {
             await new Promise<void>((resolve, reject) => {
               w.retryOtp!(
@@ -349,7 +380,13 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
           return;
         } catch (widgetErr) {
           const wMsg = widgetErr instanceof Error ? widgetErr.message : '';
-          if (!/web requests are not allowed|captcha/i.test(wMsg)) {
+          if (/ipblocked|408/i.test(wMsg)) {
+            setResendCooldown(60);
+            throw new Error(
+              'MSG91 temporarily throttled OTP requests from this IP (code 408: IPBlocked). Switch network or review IP security rules in MSG91 Dashboard.'
+            );
+          }
+          if (!/failed to load|failed to initialize/i.test(wMsg)) {
             throw widgetErr;
           }
           setUseBackendWidgetOtp(true);
@@ -359,7 +396,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
       const endpoint = otpSent && useBackendWidgetOtp ? '/api/auth/otp/retry' : '/api/auth/otp/send';
       const res = await apiFetch<{ ok: boolean; phone: string; cooldownSec?: number }>(endpoint, {
         method: 'POST',
-        body: JSON.stringify({ countryCode, phone }),
+        body: JSON.stringify({ countryCode, phone: digits, platform: 'web' }),
       });
       setUseBackendWidgetOtp(true);
       setOtpSent(true);
@@ -376,6 +413,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
     setError(null);
     setOtpStatus(null);
     const cleanOtp = otpCode.trim();
+    const digits = phone.replace(/\D/g, '').replace(/^0+/, '');
     if (!pendingWidgetToken && !/^\d{4,8}$/.test(cleanOtp)) {
       setError('Enter the verification code sent to your mobile number.');
       return;
@@ -387,10 +425,9 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
         return;
       }
 
-      if (msg91Widget && !useBackendWidgetOtp) {
-        const digits = phone.replace(/\D/g, '');
+      if (msg91WebWidget && !useBackendWidgetOtp) {
         const ccDigits = countryCode.replace(/\D/g, '') || '91';
-        const w = await ensureMsg91WidgetReady(msg91Widget, `${ccDigits}${digits}`);
+        const w = await ensureMsg91WidgetReady(msg91WebWidget, `${ccDigits}${digits}`);
         if (!w.verifyOtp) {
           throw new Error('MSG91 OTP widget verify method unavailable.');
         }
@@ -685,6 +722,14 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
               {otpStatus && (
                 <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
                   {otpStatus}
+                </div>
+              )}
+
+              {otpProvider === 'msg91_widget' && !msg91WebConfigured && !error && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+                  Web browser OTP requires configuring a Web-enabled MSG91 widget (<code>MSG91_WEB_WIDGET_ID</code> &amp;{' '}
+                  <code>MSG91_WEB_TOKEN_AUTH</code>, Mobile Integration OFF). Android OTP uses{' '}
+                  <code>SecureOTPWidgetES31</code>.
                 </div>
               )}
 

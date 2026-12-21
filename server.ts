@@ -967,6 +967,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   interface OtpChallenge {
     codeHash?: string;
     widgetReqId?: string;
+    widgetSide?: 'android' | 'web';
     mode: 'direct' | 'msg91_widget';
     expiresAt: number;
     lastSentAt: number;
@@ -975,6 +976,14 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   const otpChallenges = new Map<string, OtpChallenge>();
   const usedWidgetTokenHashes = new Map<string, number>();
   let msg91WidgetPreferMobileEndpoint = false;
+  let msg91IpBlockedUntil = 0;
+
+  function isMsg91IpBlockedResponse(body: { code?: unknown; message?: unknown } | null | undefined): boolean {
+    return (
+      String(body?.code ?? '').trim() === '408' ||
+      /ipblocked/i.test(String(body?.message ?? ''))
+    );
+  }
 
   function hashWidgetAccessToken(token: string): string {
     return crypto.createHmac('sha256', OTP_SECRET).update(`msg91_widget:${token}`).digest('hex');
@@ -990,16 +999,22 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   function getMsg91WidgetConfig() {
     const widgetId = (process.env.MSG91_WIDGET_ID || '').trim();
     const tokenAuth = (process.env.MSG91_TOKEN_AUTH || '').trim();
+    const webWidgetId = (process.env.MSG91_WEB_WIDGET_ID || '').trim();
+    const webTokenAuth = (process.env.MSG91_WEB_TOKEN_AUTH || '').trim();
     const authKey = (process.env.MSG91_AUTH_KEY || '').trim();
     return {
       widgetName: 'SecureOTPWidgetES31',
       scriptUrl: 'https://verify.msg91.com/otp-provider.js',
       widgetId,
       tokenAuth,
+      webWidgetId,
+      webTokenAuth,
       hasAuthKey: Boolean(authKey),
       clientReady: Boolean(widgetId && tokenAuth),
+      webClientReady: Boolean(webWidgetId && webTokenAuth),
       serverReady: Boolean(authKey),
       fullyConfigured: Boolean(widgetId && tokenAuth && authKey),
+      webFullyConfigured: Boolean(webWidgetId && webTokenAuth && authKey),
     };
   }
 
@@ -1048,7 +1063,8 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
 
   function normalizePhoneNumber(countryCodeRaw: unknown, phoneRaw: unknown): string | null {
     const cc = String(countryCodeRaw || '+91').replace(/[^\d+]/g, '');
-    const digits = String(phoneRaw || '').replace(/\D/g, '');
+    const rawDigits = String(phoneRaw || '').replace(/\D/g, '');
+    const digits = rawDigits.replace(/^0+/, '');
     if (digits.length < 7 || digits.length > 14) return null;
     const prefix = cc.startsWith('+') ? cc : `+${cc || '91'}`;
     const full = `${prefix}${digits}`;
@@ -1376,9 +1392,27 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
             scriptUrl: msg91Widget.scriptUrl,
             widgetId: msg91Widget.widgetId,
             tokenAuth: msg91Widget.tokenAuth,
-            webDirectAllowed: !msg91WidgetPreferMobileEndpoint,
+            mobileIntegration: true,
           }
         : null,
+      msg91AndroidWidget: msg91Widget.fullyConfigured
+        ? {
+            widgetName: msg91Widget.widgetName,
+            widgetId: msg91Widget.widgetId,
+            tokenAuth: msg91Widget.tokenAuth,
+          }
+        : null,
+      msg91WebWidget: msg91Widget.webFullyConfigured
+        ? {
+            scriptUrl: msg91Widget.scriptUrl,
+            widgetId: msg91Widget.webWidgetId,
+            tokenAuth: msg91Widget.webTokenAuth,
+          }
+        : null,
+      msg91WebConfigured: msg91Widget.webFullyConfigured,
+      msg91WebMissingEnv: msg91Widget.webFullyConfigured
+        ? []
+        : ['MSG91_WEB_WIDGET_ID', 'MSG91_WEB_TOKEN_AUTH'],
       ageVerificationConfigured: ageCfg.configured,
       ageVerificationProvider: ageCfg.activeProvider,
       demoLoginAllowed: allowDemoLogin,
@@ -1676,7 +1710,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   });
 
   app.post('/api/auth/otp/send', rateLimit('otp-send', 10, 60_000), async (req, res) => {
-    const { countryCode, phone } = req.body || {};
+    const { countryCode, phone, platform } = req.body || {};
     const normalized = normalizePhoneNumber(countryCode || '+91', phone);
     if (!normalized) {
       res.status(400).json({ error: 'Please enter a valid mobile number.' });
@@ -1693,6 +1727,16 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     }
 
     const now = Date.now();
+    if (smsInfo.provider === 'msg91_widget' && msg91IpBlockedUntil > now) {
+      const waitSec = Math.ceil((msg91IpBlockedUntil - now) / 1000);
+      res.status(429).json({
+        error: 'MSG91 temporarily throttled OTP requests from this IP (code 408: IPBlocked). Switch network or review IP security settings in MSG91 Dashboard before trying again.',
+        code: 'MSG91_IP_BLOCKED',
+        retryAfterSec: waitSec,
+      });
+      return;
+    }
+
     const existing = otpChallenges.get(normalized);
     if (existing && now - existing.lastSentAt < 60_000) {
       const waitSec = Math.ceil((60_000 - (now - existing.lastSentAt)) / 1000);
@@ -1702,23 +1746,37 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
 
     if (smsInfo.provider === 'msg91_widget') {
       const w = getMsg91WidgetConfig();
+      const requestedSide: 'web' | 'android' = platform === 'web' ? 'web' : 'android';
+      if (requestedSide === 'web' && !w.webClientReady) {
+        res.status(503).json({
+          error: 'Web OTP requires a separate browser-enabled MSG91 widget (Mobile Integration OFF): configure MSG91_WEB_WIDGET_ID and MSG91_WEB_TOKEN_AUTH on the server. Android mobile OTP uses SecureOTPWidgetES31.',
+          code: 'WEB_WIDGET_NOT_CONFIGURED',
+          missingConfig: ['MSG91_WEB_WIDGET_ID', 'MSG91_WEB_TOKEN_AUTH'],
+        });
+        return;
+      }
+
+      const activeWidgetId = requestedSide === 'web' ? w.webWidgetId : w.widgetId;
+      const activeTokenAuth = requestedSide === 'web' ? w.webTokenAuth : w.tokenAuth;
+
       const sendViaWidgetEndpoint = async (endpointUrl: string) => {
         const resp = await fetch(endpointUrl, {
           method: 'POST',
           headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',
-            tokenAuth: w.tokenAuth,
+            tokenAuth: activeTokenAuth,
           },
           body: JSON.stringify({
-            widgetId: w.widgetId,
-            tokenAuth: w.tokenAuth,
+            widgetId: activeWidgetId,
+            tokenAuth: activeTokenAuth,
             identifier: normalized.replace(/^\+/, ''),
           }),
         });
         const body = (await resp.json().catch(() => ({}))) as {
           type?: string;
           message?: string;
+          code?: number | string;
           reqId?: string;
           data?: { reqId?: string; requestId?: string; request_id?: string };
         };
@@ -1732,11 +1790,15 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       };
 
       try {
-        const primaryUrl = msg91WidgetPreferMobileEndpoint
-          ? 'https://control.msg91.com/api/v5/widget/sendOtpMobile'
-          : 'https://control.msg91.com/api/v5/widget/sendOtp';
+        const primaryUrl =
+          requestedSide === 'web'
+            ? 'https://control.msg91.com/api/v5/widget/sendOtp'
+            : platform === 'mobile' || msg91WidgetPreferMobileEndpoint
+            ? 'https://control.msg91.com/api/v5/widget/sendOtpMobile'
+            : 'https://control.msg91.com/api/v5/widget/sendOtp';
         let result = await sendViaWidgetEndpoint(primaryUrl);
         if (
+          requestedSide === 'android' &&
           !msg91WidgetPreferMobileEndpoint &&
           String(result.body?.type || '').toLowerCase() !== 'success' &&
           /web requests are not allowed/i.test(String(result.body?.message || ''))
@@ -1744,20 +1806,30 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
           msg91WidgetPreferMobileEndpoint = true;
           result = await sendViaWidgetEndpoint('https://control.msg91.com/api/v5/widget/sendOtpMobile');
         }
+        if (isMsg91IpBlockedResponse(result.body)) {
+          msg91IpBlockedUntil = Date.now() + 15 * 60_000;
+          res.status(429).json({
+            error: 'MSG91 temporarily throttled OTP requests from this IP (code 408: IPBlocked). Switch network or unblock this IP in MSG91 Dashboard before retrying.',
+            code: 'MSG91_IP_BLOCKED',
+            retryAfterSec: 900,
+          });
+          return;
+        }
         if (!result.resp.ok || String(result.body?.type || '').toLowerCase() !== 'success' || !result.reqId) {
           res
             .status(502)
-            .json({ error: result.body?.message || 'Failed to send OTP via MSG91 SecureOTPWidgetES31.' });
+            .json({ error: result.body?.message || 'Failed to send OTP via MSG91 OTP widget.' });
           return;
         }
         otpChallenges.set(normalized, {
           widgetReqId: result.reqId,
+          widgetSide: requestedSide,
           mode: 'msg91_widget',
           expiresAt: now + 5 * 60_000,
           lastSentAt: now,
           attempts: 0,
         });
-        res.json({ ok: true, phone: normalized, cooldownSec: 60, expiresInSec: 300, mode: 'msg91_widget' });
+        res.json({ ok: true, phone: normalized, cooldownSec: 60, expiresInSec: 300, mode: 'msg91_widget', widgetSide: requestedSide });
         return;
       } catch {
         res.status(502).json({ error: 'Unable to reach MSG91 OTP widget gateway right now.' });
@@ -1798,23 +1870,44 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
     }
     const smsInfo = getSmsProviderInfo();
     if (smsInfo.provider === 'msg91_widget' && existing?.mode === 'msg91_widget' && existing.widgetReqId) {
+      if (msg91IpBlockedUntil > now) {
+        const waitSec = Math.ceil((msg91IpBlockedUntil - now) / 1000);
+        res.status(429).json({
+          error: 'MSG91 temporarily throttled OTP requests from this IP (code 408: IPBlocked). Switch network or review IP security settings in MSG91 Dashboard.',
+          code: 'MSG91_IP_BLOCKED',
+          retryAfterSec: waitSec,
+        });
+        return;
+      }
       const w = getMsg91WidgetConfig();
+      const useWeb = existing.widgetSide === 'web' && w.webClientReady;
+      const activeWidgetId = useWeb ? w.webWidgetId : w.widgetId;
+      const activeTokenAuth = useWeb ? w.webTokenAuth : w.tokenAuth;
       try {
         const resp = await fetch('https://control.msg91.com/api/v5/widget/retryOtp', {
           method: 'POST',
           headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',
-            tokenAuth: w.tokenAuth,
+            tokenAuth: activeTokenAuth,
           },
           body: JSON.stringify({
-            widgetId: w.widgetId,
-            tokenAuth: w.tokenAuth,
+            widgetId: activeWidgetId,
+            tokenAuth: activeTokenAuth,
             reqId: existing.widgetReqId,
             retryChannel: retryChannel ? String(retryChannel) : null,
           }),
         });
-        const body = (await resp.json().catch(() => ({}))) as { type?: string; message?: string };
+        const body = (await resp.json().catch(() => ({}))) as { type?: string; message?: string; code?: number | string };
+        if (isMsg91IpBlockedResponse(body)) {
+          msg91IpBlockedUntil = Date.now() + 15 * 60_000;
+          res.status(429).json({
+            error: 'MSG91 temporarily throttled OTP requests from this IP (code 408: IPBlocked).',
+            code: 'MSG91_IP_BLOCKED',
+            retryAfterSec: 900,
+          });
+          return;
+        }
         if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success') {
           res.status(502).json({ error: body?.message || 'Could not resend OTP via MSG91 widget.' });
           return;
@@ -1856,17 +1949,20 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
 
     if (challenge.mode === 'msg91_widget' && challenge.widgetReqId) {
       const w = getMsg91WidgetConfig();
+      const useWeb = challenge.widgetSide === 'web' && w.webClientReady;
+      const activeWidgetId = useWeb ? w.webWidgetId : w.widgetId;
+      const activeTokenAuth = useWeb ? w.webTokenAuth : w.tokenAuth;
       try {
         const verifyResp = await fetch('https://control.msg91.com/api/v5/widget/verifyOtp', {
           method: 'POST',
           headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',
-            tokenAuth: w.tokenAuth,
+            tokenAuth: activeTokenAuth,
           },
           body: JSON.stringify({
-            widgetId: w.widgetId,
-            tokenAuth: w.tokenAuth,
+            widgetId: activeWidgetId,
+            tokenAuth: activeTokenAuth,
             reqId: challenge.widgetReqId,
             otp: cleanCode,
           }),

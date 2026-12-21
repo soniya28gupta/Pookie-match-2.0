@@ -48,11 +48,13 @@ PookieMatch integrates MSG91's **OTP Widget (`SecureOTPWidgetES31`)** across bot
 ## 3. Environment Variables (Names Only)
 
 ### Server (`server.ts` / Render Backend Environment)
-* `MSG91_AUTH_KEY` — Server-side only; already set in local `.env` (must also be set in Render Dashboard -> Environment).
-* `OTP_HMAC_SECRET` — Server-side only; already set in local `.env` (must also be set in Render Dashboard -> Environment).
-* `MSG91_WIDGET_ID` — Widget ID for `SecureOTPWidgetES31` from MSG91 Dashboard -> OTP -> Widget -> Integration (**missing in local `.env` and Render**).
-* `MSG91_TOKEN_AUTH` — Client Widget Token Auth from MSG91 Dashboard -> OTP -> Widget -> Tokens (**missing in local `.env` and Render**).
-* *(Optional fallback only for legacy non-widget endpoint)* `MSG91_TEMPLATE_ID` (not set in `.env`).
+* `MSG91_AUTH_KEY` — Server-side only; present in local `.env` and Render (used for `verifyAccessToken`).
+* `OTP_HMAC_SECRET` — Server-side only; present in local `.env` and Render (HMAC replay protection & OTP hashing).
+* `MSG91_WIDGET_ID` — Android `SecureOTPWidgetES31` (`Mobile Integration = ON`) Widget ID; present in local `.env` and Render.
+* `MSG91_TOKEN_AUTH` — Android `SecureOTPWidgetES31` Widget Token Auth; present in local `.env` and Render.
+* `MSG91_WEB_WIDGET_ID` — Separate Web-enabled MSG91 Widget ID (`Mobile Integration = OFF`) for browser `otp-provider.js` (**missing in `.env` and Render — required to send Web browser OTPs**).
+* `MSG91_WEB_TOKEN_AUTH` — Separate Web Widget Token Auth (**missing in `.env` and Render — required to send Web browser OTPs**).
+* `MSG91_TEMPLATE_ID` — **Not required** for MSG91 OTP Widget (`getWidgetProcess` confirmed `processes[MOBILE/SMS].use_default: true`); only used by legacy direct `/api/v5/otp` fallback.
 
 ### Frontend Web & Native Build
 * `VITE_API_BASE_URL` (`.env.production`) — Already set to production Render HTTPS URL.

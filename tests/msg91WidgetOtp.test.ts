@@ -53,6 +53,8 @@ async function main() {
   process.env.MSG91_AUTH_KEY = testAuthKey;
   process.env.MSG91_WIDGET_ID = testWidgetId;
   process.env.MSG91_TOKEN_AUTH = testTokenAuth;
+  delete process.env.MSG91_WEB_WIDGET_ID;
+  delete process.env.MSG91_WEB_TOKEN_AUTH;
   process.env.OTP_HMAC_SECRET = 'test_otp_hmac_secret_value_for_tests_only';
 
   const testDb = createCleanTestDb();
@@ -71,15 +73,25 @@ async function main() {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. /api/auth/providers exposes widget public config WITHOUT leaking MSG91_AUTH_KEY
+    // 1. /api/auth/providers separates Android (SecureOTPWidgetES31) from unconfigured Web widget cleanly
     const providers = await reqJson(baseUrl, '/api/auth/providers');
     assert.equal(providers.status, 200);
     assert.equal(providers.data.otpConfigured, true);
     assert.equal(providers.data.otpProvider, 'msg91_widget');
-    assert.equal(providers.data.msg91Widget?.widgetName, 'SecureOTPWidgetES31');
-    assert.equal(providers.data.msg91Widget?.widgetId, testWidgetId);
-    assert.equal(providers.data.msg91Widget?.tokenAuth, testTokenAuth);
+    assert.equal(providers.data.msg91AndroidWidget?.widgetName, 'SecureOTPWidgetES31');
+    assert.equal(providers.data.msg91AndroidWidget?.widgetId, testWidgetId);
+    assert.equal(providers.data.msg91AndroidWidget?.tokenAuth, testTokenAuth);
+    assert.equal(providers.data.msg91WebConfigured, false);
+    assert.equal(providers.data.msg91WebWidget, null);
     assert.equal(JSON.stringify(providers.data).includes(testAuthKey), false);
+
+    // 1b. Web OTP send returns 503 WEB_WIDGET_NOT_CONFIGURED (never silently sends SecureOTPWidgetES31)
+    const webNotCfg = await reqJson(baseUrl, '/api/auth/otp/send', {
+      method: 'POST',
+      body: JSON.stringify({ countryCode: '+91', phone: '9876543210', platform: 'web' }),
+    });
+    assert.equal(webNotCfg.status, 503);
+    assert.equal(webNotCfg.data.code, 'WEB_WIDGET_NOT_CONFIGURED');
 
     // 2. Empty / missing accessToken must fail 400
     const missingToken = await reqJson(baseUrl, '/api/auth/otp/widget-verify', {
@@ -90,6 +102,7 @@ async function main() {
 
     // Intercept outbound fetch ONLY for control.msg91.com while letting localhost pass through
     let lastVerifyBody: any = null;
+    let msg91SendCount = 0;
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = typeof input === 'string' ? input : String(input?.url || '');
       if (url === 'https://control.msg91.com/api/v5/widget/verifyAccessToken') {
@@ -101,7 +114,11 @@ async function main() {
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        if (tok === 'hdr.validpayload.sigone123' || tok === 'hdr.validpayload.sigtwo123') {
+        if (
+          tok === 'hdr.validpayload.sigone123' ||
+          tok === 'hdr.validpayload.sigtwo123' ||
+          tok === 'hdr.webvalid.sigthree123'
+        ) {
           return new Response(
             JSON.stringify({ message: '919876543210', type: 'success' }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -110,6 +127,7 @@ async function main() {
         return new Response(JSON.stringify({ message: 'error', type: 'error' }), { status: 200 });
       }
       if (url === 'https://control.msg91.com/api/v5/widget/sendOtp') {
+        msg91SendCount += 1;
         const body = JSON.parse(String(init?.body || '{}'));
         if (String(body.identifier || '').endsWith('9876543219')) {
           return new Response(
@@ -123,6 +141,14 @@ async function main() {
         );
       }
       if (url === 'https://control.msg91.com/api/v5/widget/sendOtpMobile') {
+        msg91SendCount += 1;
+        const body = JSON.parse(String(init?.body || '{}'));
+        if (String(body.identifier || '').endsWith('9876500408')) {
+          return new Response(
+            JSON.stringify({ type: 'error', message: 'IPBlocked', code: '408' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         return new Response(
           JSON.stringify({ type: 'success', message: 'req_mobile_fallback_99' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -245,15 +271,75 @@ async function main() {
     assert.equal(goodOtpLogin.data.user.id, validCreate.data.user.id);
     assert.equal(testDb.users.length, beforeUsersCount + 1); // no duplicate account
 
-    // 9. When MSG91 sendOtp rejects web requests, server automatically falls back to sendOtpMobile
-    const mobileFallbackSend = await reqJson(baseUrl, '/api/auth/otp/send', {
+    // 9. Android explicit platform='mobile' uses sendOtpMobile & SecureOTPWidgetES31; Web widget works when configured
+    const mobileSend = await reqJson(baseUrl, '/api/auth/otp/send', {
       method: 'POST',
-      body: JSON.stringify({ countryCode: '+91', phone: '9876543219' }),
+      body: JSON.stringify({ countryCode: '+91', phone: '09876543219', platform: 'mobile' }),
     });
-    assert.equal(mobileFallbackSend.status, 200);
-    assert.equal(mobileFallbackSend.data.mode, 'msg91_widget');
+    assert.equal(mobileSend.status, 200);
+    assert.equal(mobileSend.data.phone, '+919876543219'); // leading zero normalized
+    assert.equal(mobileSend.data.widgetSide, 'android');
 
-    // 10. Web Google OAuth bridge opens full Google Account Chooser (prompt=select_account)
+    // Web widget flow once MSG91_WEB_WIDGET_ID & MSG91_WEB_TOKEN_AUTH are set
+    process.env.MSG91_WEB_WIDGET_ID = 'test_web_widget_id';
+    process.env.MSG91_WEB_TOKEN_AUTH = 'test_web_token_auth';
+    const webProviders = await reqJson(baseUrl, '/api/auth/providers');
+    assert.equal(webProviders.data.msg91WebConfigured, true);
+    assert.equal(webProviders.data.msg91WebWidget?.widgetId, 'test_web_widget_id');
+    const webSend = await reqJson(baseUrl, '/api/auth/otp/send', {
+      method: 'POST',
+      body: JSON.stringify({ countryCode: '+91', phone: '9876543218', platform: 'web' }),
+    });
+    assert.equal(webSend.status, 200);
+    assert.equal(webSend.data.widgetSide, 'web');
+    const webVerify = await reqJson(baseUrl, '/api/auth/otp/widget-verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        accessToken: 'hdr.webvalid.sigthree123',
+        countryCode: '+91',
+        phone: '9876543210',
+      }),
+    });
+    assert.equal(webVerify.status, 200);
+
+    // 10. Expired/missing OTP rejected (400) & 5 wrong-attempt brute-force lockout (429)
+    const unrequestedVerify = await reqJson(baseUrl, '/api/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ countryCode: '+91', phone: '9876500111', code: '123456' }),
+    });
+    assert.equal(unrequestedVerify.status, 400);
+
+    for (let i = 0; i < 5; i++) {
+      const attempt = await reqJson(baseUrl, '/api/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({ countryCode: '+91', phone: '9876543218', code: '999999' }),
+      });
+      assert.equal(attempt.status, 401);
+    }
+    const lockedAttempt = await reqJson(baseUrl, '/api/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ countryCode: '+91', phone: '9876543218', code: '123456' }),
+    });
+    assert.equal(lockedAttempt.status, 429);
+
+    // 11. IPBlocked (code 408) stops immediately without retrying & activates circuit breaker
+    const ipBlockedRes = await reqJson(baseUrl, '/api/auth/otp/send', {
+      method: 'POST',
+      body: JSON.stringify({ countryCode: '+91', phone: '9876500408', platform: 'mobile' }),
+    });
+    assert.equal(ipBlockedRes.status, 429);
+    assert.equal(ipBlockedRes.data.code, 'MSG91_IP_BLOCKED');
+
+    const countBeforeCooldown = msg91SendCount;
+    const circuitBrokenRes = await reqJson(baseUrl, '/api/auth/otp/send', {
+      method: 'POST',
+      body: JSON.stringify({ countryCode: '+91', phone: '9876500409', platform: 'mobile' }),
+    });
+    assert.equal(circuitBrokenRes.status, 429);
+    assert.equal(circuitBrokenRes.data.code, 'MSG91_IP_BLOCKED');
+    assert.equal(msg91SendCount, countBeforeCooldown); // zero outbound retries to MSG91 while blocked
+
+    // 12. Web Google OAuth bridge opens full Google Account Chooser (prompt=select_account)
     process.env.GOOGLE_WEB_CLIENT_ID = 'test-web-client.apps.googleusercontent.com';
     process.env.GOOGLE_WEB_CLIENT_SECRET = 'test-web-secret';
     const googleStartRes = await fetch(

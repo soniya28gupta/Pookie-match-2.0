@@ -395,9 +395,10 @@ function HomeScreen() {
               setGoogleClientId(String(p.googleClientId));
             }
             setGoogleWebBridgeConfigured(Boolean(p?.googleWebBridgeConfigured));
+            const androidW = p?.msg91AndroidWidget || p?.msg91Widget;
             setMsg91Widget(
-              p?.msg91Widget?.widgetId && p?.msg91Widget?.tokenAuth
-                ? { widgetId: String(p.msg91Widget.widgetId), tokenAuth: String(p.msg91Widget.tokenAuth) }
+              androidW?.widgetId && androidW?.tokenAuth
+                ? { widgetId: String(androidW.widgetId), tokenAuth: String(androidW.tokenAuth) }
                 : null
             );
             setDemoLoginAllowed(Boolean(p?.demoLoginAllowed));
@@ -701,7 +702,7 @@ function HomeScreen() {
     setErr('');
     setOtpStatusMsg('');
     setPendingWidgetToken(null);
-    const digits = phoneNumber.replace(/\D/g, '');
+    const digits = phoneNumber.replace(/\D/g, '').replace(/^0+/, '');
     if (!/^\d{7,14}$/.test(digits)) {
       setErr('Please enter a valid mobile number.');
       return;
@@ -711,8 +712,9 @@ function HomeScreen() {
     if (!activeWidget) {
       try {
         const p: any = await api('/api/auth/providers');
-        if (p?.msg91Widget?.widgetId && p?.msg91Widget?.tokenAuth) {
-          activeWidget = { widgetId: String(p.msg91Widget.widgetId), tokenAuth: String(p.msg91Widget.tokenAuth) };
+        const androidW = p?.msg91AndroidWidget || p?.msg91Widget;
+        if (androidW?.widgetId && androidW?.tokenAuth) {
+          activeWidget = { widgetId: String(androidW.widgetId), tokenAuth: String(androidW.tokenAuth) };
           setMsg91Widget(activeWidget);
         }
       } catch {
@@ -752,7 +754,13 @@ function HomeScreen() {
         });
         const body: any = await resp.json().catch(() => ({}));
         if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success') {
-          setErr(body?.message || 'Unable to deliver OTP via MSG91 SecureOTPWidgetES31.');
+          const msg = String(body?.message || '');
+          if (String(body?.code ?? '') === '408' || /ipblocked/i.test(msg)) {
+            setResendCooldown(60);
+            setErr('MSG91 temporarily throttled OTP requests from this IP (code 408: IPBlocked). Switch network or try again later.');
+            return;
+          }
+          setErr(msg || 'Unable to deliver OTP via MSG91 SecureOTPWidgetES31.');
           return;
         }
         if (!isRetry) {
