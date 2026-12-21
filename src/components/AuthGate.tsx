@@ -45,6 +45,7 @@ interface Msg91WidgetConfig {
   scriptUrl?: string;
   widgetId: string;
   tokenAuth: string;
+  webDirectAllowed?: boolean;
 }
 
 export function AuthGate({ onAuthenticated }: AuthGateProps) {
@@ -85,6 +86,9 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
         setGoogleClientId(res.googleClientId || null);
         setGoogleWebBridgeConfigured(Boolean(res.googleWebBridgeConfigured));
         setMsg91Widget(res.msg91Widget?.widgetId && res.msg91Widget?.tokenAuth ? res.msg91Widget : null);
+        if (res.msg91Widget && res.msg91Widget.webDirectAllowed === false) {
+          setUseBackendWidgetOtp(true);
+        }
         setDemoLoginAllowed(Boolean(res.demoLoginAllowed));
       })
       .catch(() => {});

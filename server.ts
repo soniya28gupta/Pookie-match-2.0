@@ -974,6 +974,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   }
   const otpChallenges = new Map<string, OtpChallenge>();
   const usedWidgetTokenHashes = new Map<string, number>();
+  let msg91WidgetPreferMobileEndpoint = false;
 
   function hashWidgetAccessToken(token: string): string {
     return crypto.createHmac('sha256', OTP_SECRET).update(`msg91_widget:${token}`).digest('hex');
@@ -1355,6 +1356,7 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
             scriptUrl: msg91Widget.scriptUrl,
             widgetId: msg91Widget.widgetId,
             tokenAuth: msg91Widget.tokenAuth,
+            webDirectAllowed: !msg91WidgetPreferMobileEndpoint,
           }
         : null,
       ageVerificationConfigured: ageCfg.configured,
@@ -1710,11 +1712,16 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       };
 
       try {
-        let result = await sendViaWidgetEndpoint('https://control.msg91.com/api/v5/widget/sendOtp');
+        const primaryUrl = msg91WidgetPreferMobileEndpoint
+          ? 'https://control.msg91.com/api/v5/widget/sendOtpMobile'
+          : 'https://control.msg91.com/api/v5/widget/sendOtp';
+        let result = await sendViaWidgetEndpoint(primaryUrl);
         if (
+          !msg91WidgetPreferMobileEndpoint &&
           String(result.body?.type || '').toLowerCase() !== 'success' &&
           /web requests are not allowed/i.test(String(result.body?.message || ''))
         ) {
+          msg91WidgetPreferMobileEndpoint = true;
           result = await sendViaWidgetEndpoint('https://control.msg91.com/api/v5/widget/sendOtpMobile');
         }
         if (!result.resp.ok || String(result.body?.type || '').toLowerCase() !== 'success' || !result.reqId) {
