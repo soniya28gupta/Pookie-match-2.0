@@ -110,8 +110,21 @@ async function main() {
         return new Response(JSON.stringify({ message: 'error', type: 'error' }), { status: 200 });
       }
       if (url === 'https://control.msg91.com/api/v5/widget/sendOtp') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        if (String(body.identifier || '').endsWith('9876543219')) {
+          return new Response(
+            JSON.stringify({ type: 'error', message: 'Web requests are not allowed for this widget.' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         return new Response(
           JSON.stringify({ type: 'success', message: 'req_test_12345', reqId: 'req_test_12345' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === 'https://control.msg91.com/api/v5/widget/sendOtpMobile') {
+        return new Response(
+          JSON.stringify({ type: 'success', message: 'req_mobile_fallback_99' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -231,6 +244,26 @@ async function main() {
     assert.equal(goodOtpLogin.status, 200);
     assert.equal(goodOtpLogin.data.user.id, validCreate.data.user.id);
     assert.equal(testDb.users.length, beforeUsersCount + 1); // no duplicate account
+
+    // 9. When MSG91 sendOtp rejects web requests, server automatically falls back to sendOtpMobile
+    const mobileFallbackSend = await reqJson(baseUrl, '/api/auth/otp/send', {
+      method: 'POST',
+      body: JSON.stringify({ countryCode: '+91', phone: '9876543219' }),
+    });
+    assert.equal(mobileFallbackSend.status, 200);
+    assert.equal(mobileFallbackSend.data.mode, 'msg91_widget');
+
+    // 10. Web Google OAuth bridge opens full Google Account Chooser (prompt=select_account)
+    process.env.GOOGLE_WEB_CLIENT_ID = 'test-web-client.apps.googleusercontent.com';
+    process.env.GOOGLE_WEB_CLIENT_SECRET = 'test-web-secret';
+    const googleStartRes = await fetch(
+      `${baseUrl}/api/auth/google/start?platform=web&returnTo=${encodeURIComponent('https://pookie-match-2-0.onrender.com')}`,
+      { redirect: 'manual' }
+    );
+    assert.equal(googleStartRes.status, 302);
+    const redirectLoc = googleStartRes.headers.get('location') || '';
+    assert.ok(redirectLoc.startsWith('https://accounts.google.com/o/oauth2/v2/auth?'));
+    assert.ok(redirectLoc.includes('prompt=select_account'));
 
     console.log('ALL_MSG91_WIDGET_OTP_TESTS_PASSED');
   } finally {

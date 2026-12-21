@@ -1377,8 +1377,15 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       (process.env.APP_URL || '').trim().replace(/\/+$/, '') ||
       `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`;
     const callbackUrl = `${baseUrl}/api/auth/google/callback`;
+    const rawReturnTo = typeof req.query.returnTo === 'string' ? req.query.returnTo.trim().replace(/\/+$/, '') : '';
+    const allowedOriginPattern = /^https:\/\/[a-z0-9.-]+$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+    const returnTo = allowedOriginPattern.test(rawReturnTo) ? rawReturnTo : baseUrl;
     const state = Buffer.from(
-      JSON.stringify({ platform: req.query.platform === 'mobile' ? 'mobile' : 'web', ts: Date.now() })
+      JSON.stringify({
+        platform: req.query.platform === 'mobile' ? 'mobile' : 'web',
+        returnTo,
+        ts: Date.now(),
+      })
     ).toString('base64url');
     const url =
       'https://accounts.google.com/o/oauth2/v2/auth?' +
@@ -1395,21 +1402,51 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
   });
 
   app.get('/api/auth/google/callback', async (req, res) => {
+    const baseUrl =
+      (process.env.APP_URL || '').trim().replace(/\/+$/, '') ||
+      `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`;
+    let statePlatform: 'web' | 'mobile' = 'mobile';
+    let stateReturnTo = baseUrl;
+    try {
+      const rawState = typeof req.query.state === 'string' ? req.query.state : '';
+      if (rawState) {
+        const parsed = JSON.parse(Buffer.from(rawState, 'base64url').toString('utf8')) as {
+          platform?: string;
+          returnTo?: string;
+        };
+        if (parsed.platform === 'web') statePlatform = 'web';
+        if (
+          typeof parsed.returnTo === 'string' &&
+          /^https:\/\/[a-z0-9.-]+$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(parsed.returnTo)
+        ) {
+          stateReturnTo = parsed.returnTo.replace(/\/+$/, '');
+        }
+      }
+    } catch {
+      // default to mobile deep link fallback
+    }
+
+    const redirectSuccess = (idToken: string) =>
+      statePlatform === 'web'
+        ? `${stateReturnTo}/#google_id_token=${encodeURIComponent(idToken)}`
+        : `pookiematch://auth/google?id_token=${encodeURIComponent(idToken)}`;
+    const redirectError = (message: string) =>
+      statePlatform === 'web'
+        ? `${stateReturnTo}/#google_auth_error=${encodeURIComponent(message)}`
+        : `pookiematch://auth/google?error=${encodeURIComponent(message)}`;
+
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const errParam = typeof req.query.error === 'string' ? req.query.error : '';
     if (errParam || !code) {
-      res.redirect(`pookiematch://auth/google?error=${encodeURIComponent(errParam || 'cancelled')}`);
+      res.redirect(redirectError(errParam || 'cancelled'));
       return;
     }
     const clientId = (process.env.GOOGLE_WEB_CLIENT_ID || getGoogleClientIds()[0] || '').trim();
     const clientSecret = (process.env.GOOGLE_WEB_CLIENT_SECRET || '').trim();
     if (!clientId || !clientSecret) {
-      res.redirect(`pookiematch://auth/google?error=${encodeURIComponent('Google OAuth is not configured on server')}`);
+      res.redirect(redirectError('Google OAuth is not configured on server'));
       return;
     }
-    const baseUrl =
-      (process.env.APP_URL || '').trim().replace(/\/+$/, '') ||
-      `${req.headers['x-forwarded-proto'] || req.protocol}://${req.get('host')}`;
     const callbackUrl = `${baseUrl}/api/auth/google/callback`;
     try {
       const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
@@ -1425,12 +1462,12 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
       });
       const tokenData = (await tokenResp.json().catch(() => ({}))) as { id_token?: string; error?: string };
       if (!tokenResp.ok || !tokenData.id_token) {
-        res.redirect(`pookiematch://auth/google?error=${encodeURIComponent(tokenData.error || 'Token exchange failed')}`);
+        res.redirect(redirectError(tokenData.error || 'Token exchange failed'));
         return;
       }
-      res.redirect(`pookiematch://auth/google?id_token=${encodeURIComponent(tokenData.id_token)}`);
+      res.redirect(redirectSuccess(tokenData.id_token));
     } catch {
-      res.redirect(`pookiematch://auth/google?error=${encodeURIComponent('Google token exchange failed')}`);
+      res.redirect(redirectError('Google token exchange failed'));
     }
   });
 
@@ -1643,8 +1680,8 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
 
     if (smsInfo.provider === 'msg91_widget') {
       const w = getMsg91WidgetConfig();
-      try {
-        const resp = await fetch('https://control.msg91.com/api/v5/widget/sendOtp', {
+      const sendViaWidgetEndpoint = async (endpointUrl: string) => {
+        const resp = await fetch(endpointUrl, {
           method: 'POST',
           headers: {
             Accept: 'application/json',
@@ -1669,12 +1706,25 @@ export async function createPookieExpressServer(opts: PookieServerOptions = {}) 
           (typeof body?.data?.requestId === 'string' && body.data.requestId) ||
           (typeof body?.data?.request_id === 'string' && body.data.request_id) ||
           (typeof body?.message === 'string' ? body.message : '');
-        if (!resp.ok || String(body?.type || '').toLowerCase() !== 'success' || !reqId) {
-          res.status(502).json({ error: body?.message || 'Failed to send OTP via MSG91 SecureOTPWidgetES31.' });
+        return { resp, body, reqId };
+      };
+
+      try {
+        let result = await sendViaWidgetEndpoint('https://control.msg91.com/api/v5/widget/sendOtp');
+        if (
+          String(result.body?.type || '').toLowerCase() !== 'success' &&
+          /web requests are not allowed/i.test(String(result.body?.message || ''))
+        ) {
+          result = await sendViaWidgetEndpoint('https://control.msg91.com/api/v5/widget/sendOtpMobile');
+        }
+        if (!result.resp.ok || String(result.body?.type || '').toLowerCase() !== 'success' || !result.reqId) {
+          res
+            .status(502)
+            .json({ error: result.body?.message || 'Failed to send OTP via MSG91 SecureOTPWidgetES31.' });
           return;
         }
         otpChallenges.set(normalized, {
-          widgetReqId: reqId,
+          widgetReqId: result.reqId,
           mode: 'msg91_widget',
           expiresAt: now + 5 * 60_000,
           lastSentAt: now,

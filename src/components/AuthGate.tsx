@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Heart, Phone, ShieldCheck, Sparkles, UserCheck } from 'lucide-react';
-import { apiFetch, setStoredToken } from '../lib/api';
+import { apiFetch, resolveApiUrl, setStoredToken } from '../lib/api';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import type { UserProfile } from '../types';
 
@@ -62,7 +62,9 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const [resendCooldown, setResendCooldown] = useState(0);
   const [googleClientId, setGoogleClientId] = useState<string | null>(null);
   const [googleConfigured, setGoogleConfigured] = useState(false);
+  const [googleWebBridgeConfigured, setGoogleWebBridgeConfigured] = useState(false);
   const [msg91Widget, setMsg91Widget] = useState<Msg91WidgetConfig | null>(null);
+  const [useBackendWidgetOtp, setUseBackendWidgetOtp] = useState(false);
   const [widgetReqId, setWidgetReqId] = useState<string | null>(null);
   const [pendingWidgetToken, setPendingWidgetToken] = useState<string | null>(null);
   const [demoLoginAllowed, setDemoLoginAllowed] = useState(false);
@@ -74,17 +76,50 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
     apiFetch<{
       googleConfigured?: boolean;
       googleClientId?: string | null;
+      googleWebBridgeConfigured?: boolean;
       msg91Widget?: Msg91WidgetConfig | null;
       demoLoginAllowed?: boolean;
     }>('/api/auth/providers')
       .then((res) => {
         setGoogleConfigured(Boolean(res.googleConfigured && res.googleClientId));
         setGoogleClientId(res.googleClientId || null);
+        setGoogleWebBridgeConfigured(Boolean(res.googleWebBridgeConfigured));
         setMsg91Widget(res.msg91Widget?.widgetId && res.msg91Widget?.tokenAuth ? res.msg91Widget : null);
         setDemoLoginAllowed(Boolean(res.demoLoginAllowed));
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.location.hash) return;
+    const rawHash = window.location.hash.replace(/^#/, '');
+    const params = new URLSearchParams(rawHash);
+    const idToken = params.get('google_id_token');
+    const authErr = params.get('google_auth_error');
+    if (!idToken && !authErr) return;
+
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (authErr) {
+      setError(authErr === 'cancelled' || authErr === 'access_denied' ? 'Google Sign-In was cancelled.' : authErr);
+      return;
+    }
+    if (idToken) {
+      setLoading(true);
+      setError(null);
+      apiFetch<{ user: UserProfile; token: string }>('/api/auth/google', {
+        method: 'POST',
+        body: JSON.stringify({ idToken, adultConfirmed: true, city }),
+      })
+        .then((res) => {
+          setStoredToken(res.token);
+          onAuthenticated(res.user);
+        })
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : 'Google Sign-In failed');
+        })
+        .finally(() => setLoading(false));
+    }
+  }, [city, onAuthenticated]);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -94,10 +129,46 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
   async function handleGoogleSignIn() {
     setError(null);
-    if (!googleConfigured || !googleClientId) {
-      setError('Google Sign-In requires GOOGLE_CLIENT_ID configured in backend environment variables.');
+    let bridgeReady = googleWebBridgeConfigured;
+    let resolvedConfigured = googleConfigured;
+    let resolvedClientId = googleClientId;
+
+    if (!bridgeReady) {
+      setLoading(true);
+      try {
+        const res = await apiFetch<{
+          googleConfigured?: boolean;
+          googleClientId?: string | null;
+          googleWebBridgeConfigured?: boolean;
+        }>('/api/auth/providers');
+        bridgeReady = Boolean(res.googleWebBridgeConfigured);
+        resolvedConfigured = Boolean(res.googleConfigured && res.googleClientId);
+        resolvedClientId = res.googleClientId || resolvedClientId;
+        setGoogleWebBridgeConfigured(bridgeReady);
+        setGoogleConfigured(resolvedConfigured);
+        if (resolvedClientId) setGoogleClientId(resolvedClientId);
+      } catch (err) {
+        setLoading(false);
+        setError(err instanceof Error ? err.message : 'Unable to reach server for Google Sign-In.');
+        return;
+      }
+    }
+
+    if (bridgeReady) {
+      setLoading(true);
+      const startUrl = resolveApiUrl(
+        `/api/auth/google/start?platform=web&returnTo=${encodeURIComponent(window.location.origin)}`
+      );
+      window.location.assign(startUrl);
       return;
     }
+
+    if (!resolvedConfigured || !resolvedClientId) {
+      setLoading(false);
+      setError('Google Sign-In requires GOOGLE_WEB_CLIENT_ID and GOOGLE_WEB_CLIENT_SECRET configured on backend.');
+      return;
+    }
+
     setLoading(true);
     try {
       await new Promise<void>((resolve, reject) => {
@@ -121,7 +192,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
       const idToken = await new Promise<string>((resolve, reject) => {
         w.google.accounts.id.initialize({
-          client_id: googleClientId,
+          client_id: resolvedClientId,
           callback: (resp: { credential?: string }) => {
             if (resp?.credential) resolve(resp.credential);
             else reject(new Error('Google Sign-In was cancelled.'));
@@ -129,7 +200,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
         });
         w.google.accounts.id.prompt((notification: { isNotDisplayed?: () => boolean; isSkippedMoment?: () => boolean }) => {
           if (notification.isNotDisplayed?.() || notification.isSkippedMoment?.()) {
-            reject(new Error('Google One Tap could not display. Allow third-party sign-in popups or check authorized origins in Google Cloud Console.'));
+            reject(new Error('Google Account Chooser could not open. Verify GOOGLE_WEB_CLIENT_SECRET on the server.'));
           }
         });
       });
@@ -243,39 +314,50 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
 
     setLoading(true);
     try {
-      if (msg91Widget) {
-        const w = await ensureMsg91WidgetReady(msg91Widget, identifierDigits);
-        if (otpSent && widgetReqId && w.retryOtp) {
-          await new Promise<void>((resolve, reject) => {
-            w.retryOtp!(
-              null,
-              () => resolve(),
-              (err: any) => reject(new Error(err?.message || 'Unable to resend OTP via MSG91 widget.')),
-              widgetReqId
-            );
-          });
-        } else if (w.sendOtp) {
-          const reqId = await new Promise<string | null>((resolve, reject) => {
-            w.sendOtp!(
-              identifierDigits,
-              (data: any) => resolve(typeof data?.reqId === 'string' ? data.reqId : typeof data?.message === 'string' ? data.message : null),
-              (err: any) => reject(new Error(err?.message || 'Unable to send OTP via MSG91 widget.'))
-            );
-          });
-          setWidgetReqId(reqId);
-        } else {
-          throw new Error('MSG91 OTP widget failed to initialize in this browser.');
+      if (msg91Widget && !useBackendWidgetOtp) {
+        try {
+          const w = await ensureMsg91WidgetReady(msg91Widget, identifierDigits);
+          if (otpSent && widgetReqId && w.retryOtp) {
+            await new Promise<void>((resolve, reject) => {
+              w.retryOtp!(
+                null,
+                () => resolve(),
+                (err: any) => reject(new Error(err?.message || 'Unable to resend OTP via MSG91 widget.')),
+                widgetReqId
+              );
+            });
+          } else if (w.sendOtp) {
+            const reqId = await new Promise<string | null>((resolve, reject) => {
+              w.sendOtp!(
+                identifierDigits,
+                (data: any) =>
+                  resolve(typeof data?.reqId === 'string' ? data.reqId : typeof data?.message === 'string' ? data.message : null),
+                (err: any) => reject(new Error(err?.message || 'Unable to send OTP via MSG91 widget.'))
+              );
+            });
+            setWidgetReqId(reqId);
+          } else {
+            throw new Error('MSG91 OTP widget failed to initialize in this browser.');
+          }
+          setOtpSent(true);
+          setResendCooldown(60);
+          setOtpStatus(`OTP sent to +${identifierDigits}. Valid for 5 minutes.`);
+          return;
+        } catch (widgetErr) {
+          const wMsg = widgetErr instanceof Error ? widgetErr.message : '';
+          if (!/web requests are not allowed|captcha/i.test(wMsg)) {
+            throw widgetErr;
+          }
+          setUseBackendWidgetOtp(true);
         }
-        setOtpSent(true);
-        setResendCooldown(60);
-        setOtpStatus(`OTP sent to +${identifierDigits}. Valid for 5 minutes.`);
-        return;
       }
 
-      const res = await apiFetch<{ ok: boolean; phone: string; cooldownSec?: number }>('/api/auth/otp/send', {
+      const endpoint = otpSent && useBackendWidgetOtp ? '/api/auth/otp/retry' : '/api/auth/otp/send';
+      const res = await apiFetch<{ ok: boolean; phone: string; cooldownSec?: number }>(endpoint, {
         method: 'POST',
         body: JSON.stringify({ countryCode, phone }),
       });
+      setUseBackendWidgetOtp(true);
       setOtpSent(true);
       setResendCooldown(res.cooldownSec || 60);
       setOtpStatus(`OTP sent to ${res.phone}. Valid for 5 minutes.`);
@@ -301,7 +383,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
         return;
       }
 
-      if (msg91Widget) {
+      if (msg91Widget && !useBackendWidgetOtp) {
         const digits = phone.replace(/\D/g, '');
         const ccDigits = countryCode.replace(/\D/g, '') || '91';
         const w = await ensureMsg91WidgetReady(msg91Widget, `${ccDigits}${digits}`);

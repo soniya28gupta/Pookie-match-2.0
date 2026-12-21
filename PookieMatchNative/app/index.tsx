@@ -727,7 +727,7 @@ function HomeScreen() {
         const isRetry = Boolean(otpSent && widgetReqId);
         const url = isRetry
           ? 'https://control.msg91.com/api/v5/widget/retryOtp'
-          : 'https://control.msg91.com/api/v5/widget/sendOtp';
+          : 'https://control.msg91.com/api/v5/widget/sendOtpMobile';
         const resp = await fetch(url, {
           method: 'POST',
           headers: {
